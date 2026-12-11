@@ -30,7 +30,7 @@ func OpenAppWindow(url string) {
 	for _, ep := range edgePaths {
 		if _, err := os.Stat(ep); err == nil {
 			exePtr, _ := syscall.UTF16PtrFromString(ep)
-			args := `--app=` + url + ` --window-size=860,680 --user-data-dir="` + profileDir + `"`
+			args := `--app=` + url + ` --window-size=700,600 --user-data-dir="` + profileDir + `"`
 			argsPtr, _ := syscall.UTF16PtrFromString(args)
 			procShellExecuteW.Call(
 				0,

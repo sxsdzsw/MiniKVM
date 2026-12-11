@@ -23,6 +23,7 @@ var (
 	procSetClipData          = user32Clip.NewProc("SetClipboardData")
 	procIsFormatAvail        = user32Clip.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipFormatW  = user32Clip.NewProc("RegisterClipboardFormatW")
+	procGetClipSeqNum        = user32Clip.NewProc("GetClipboardSequenceNumber")
 	procGlobalAlloc          = kernel32Clip.NewProc("GlobalAlloc")
 	procGlobalLock           = kernel32Clip.NewProc("GlobalLock")
 	procGlobalUnlock         = kernel32Clip.NewProc("GlobalUnlock")
@@ -45,6 +46,15 @@ func getPNGFormat() uintptr {
 		pngFormatID, _, _ = procRegisterClipFormatW.Call(uintptr(unsafe.Pointer(name)))
 	}
 	return pngFormatID
+}
+
+// ClipboardSeq returns Windows GetClipboardSequenceNumber to avoid polling unchanged clipboards or echo loops.
+func ClipboardSeq() int64 {
+	if procGetClipSeqNum.Find() != nil {
+		return 0
+	}
+	seq, _, _ := procGetClipSeqNum.Call()
+	return int64(seq)
 }
 
 // ReadLocalClipboard reads CF_HDROP (files), PNG/CF_DIB (image), or CF_UNICODETEXT on Windows.

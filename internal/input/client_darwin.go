@@ -56,24 +56,25 @@ static void mk_warp_to_entry_edge(int fromRightEdge, double normY) {
     }
 }
 
-static void mk_park_cursor_away_from_edge(int returnEdge) {
-    if (returnEdge == 0) return;
+static void mk_get_cursor_pos(double *outX, double *outY) {
     CGEventRef cur = CGEventCreate(NULL);
     CGPoint pt = CGEventGetLocation(cur);
     CFRelease(cur);
+    *outX = pt.x;
+    *outY = pt.y;
+}
 
+static void mk_warp_cursor_abs(double x, double y) {
+    CGAssociateMouseAndMouseCursorPosition(true);
+    CGWarpMouseCursorPosition(CGPointMake(x, y));
+}
+
+// Park inactive Mac cursor at bottom-right corner so the arrow hangs off-screen (visually hidden).
+static void mk_hide_cursor_corner(void) {
     CGRect b = mk_all_displays_bounds();
-    double minX = b.origin.x;
     double maxX = b.origin.x + b.size.width - 1.0;
-    double nx = pt.x;
-    if (returnEdge == 2 && nx > maxX - 40.0) {
-        nx = maxX - 40.0;
-    } else if (returnEdge == 1 && nx < minX + 40.0) {
-        nx = minX + 40.0;
-    } else {
-        return;
-    }
-    CGWarpMouseCursorPosition(CGPointMake(nx, pt.y));
+    double maxY = b.origin.y + b.size.height - 1.0;
+    CGWarpMouseCursorPosition(CGPointMake(maxX, maxY));
 }
 
 // Moves cursor by (dx, dy). Returns 1 if it crossed the return edge (and sets *outNormY).
@@ -190,6 +191,9 @@ type ClientInjector struct {
 	activeButton       int
 	returnEdge         int // 0=none, 1=left returns to Master, 2=right returns to Master
 	returnBlockedUntil time.Time
+	savedX             float64
+	savedY             float64
+	hasSavedPos        bool
 	onReturnEdge       func(normY float64)
 }
 
@@ -211,7 +215,7 @@ func (c *ClientInjector) SetOnReturnEdge(fn func(normY float64)) {
 	c.mu.Unlock()
 }
 
-// OnFocusEnter sets up the return edge with a 400ms grace period to prevent instant bounce-back.
+// OnFocusEnter sets up the return edge with a 200ms grace period to prevent instant bounce-back.
 func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotkey bool) {
 	c.mu.Lock()
 	c.focused = true
@@ -224,6 +228,8 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 		c.returnEdge = 0
 	}
 	c.returnBlockedUntil = time.Now().Add(200 * time.Millisecond)
+	hasSaved := c.hasSavedPos
+	sx, sy := c.savedX, c.savedY
 	c.mu.Unlock()
 
 	if !viaHotkey {
@@ -232,18 +238,25 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 		} else if masterEdge == "right" {
 			C.mk_warp_to_entry_edge(0, C.double(normY))
 		}
+	} else if hasSaved {
+		C.mk_warp_cursor_abs(C.double(sx), C.double(sy))
 	}
 }
 
 func (c *ClientInjector) OnFocusLeave() {
+	var curX, curY C.double
+	C.mk_get_cursor_pos(&curX, &curY)
 	c.mu.Lock()
-	oldEdge := c.returnEdge
+	if c.focused {
+		c.savedX = float64(curX)
+		c.savedY = float64(curY)
+		c.hasSavedPos = true
+	}
 	c.focused = false
 	c.activeButton = 0
 	c.returnEdge = 0
 	c.mu.Unlock()
-	// Park Mac cursor 40px inside the screen so it never stays stuck on the return edge.
-	C.mk_park_cursor_away_from_edge(C.int(oldEdge))
+	C.mk_hide_cursor_corner()
 }
 
 func (c *ClientInjector) MoveRelative(dx, dy int16) {
@@ -265,11 +278,10 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 	crossed := C.mk_move_mouse_relative(C.int(dx), C.int(dy), C.int(btn), C.int(retEdge), C.int(allowRet), &outNormY)
 	if crossed != 0 && cb != nil {
 		c.mu.Lock()
-		oldEdge := c.returnEdge
 		c.focused = false
 		c.returnEdge = 0
 		c.mu.Unlock()
-		C.mk_park_cursor_away_from_edge(C.int(oldEdge))
+		C.mk_hide_cursor_corner()
 		cb(float64(outNormY))
 	}
 }

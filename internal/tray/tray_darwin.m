@@ -1,14 +1,19 @@
 #import <AppKit/AppKit.h>
 
+extern void goTrayOnOpenUI(void);
 extern void goTrayOnQuit(void);
 
 @interface MiniKVMTrayDelegate : NSObject
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *statusMenuItem;
+- (void)handleOpenUI:(id)sender;
 - (void)handleQuit:(id)sender;
 @end
 
 @implementation MiniKVMTrayDelegate
+- (void)handleOpenUI:(id)sender {
+    goTrayOnOpenUI();
+}
 - (void)handleQuit:(id)sender {
     goTrayOnQuit();
     [NSApp terminate:nil];
@@ -20,7 +25,7 @@ static MiniKVMTrayDelegate *gTrayDelegate = nil;
 void mk_tray_run(const char* title, const char* statusText) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
         gTrayDelegate = [[MiniKVMTrayDelegate alloc] init];
         NSStatusBar *bar = [NSStatusBar systemStatusBar];
@@ -33,12 +38,19 @@ void mk_tray_run(const char* title, const char* statusText) {
         item.button.toolTip = nsStatus;
 
         NSMenu *menu = [[NSMenu alloc] init];
+        NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开 MiniKVM 主界面"
+                                                          action:@selector(handleOpenUI:)
+                                                   keyEquivalent:@"o"];
+        openItem.target = gTrayDelegate;
+        [menu addItem:openItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+
         NSMenuItem *statusItem = [[NSMenuItem alloc] initWithTitle:nsStatus action:nil keyEquivalent:@""];
         statusItem.enabled = NO;
         [menu addItem:statusItem];
         [menu addItem:[NSMenuItem separatorItem]];
 
-        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit MiniKVM"
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 MiniKVM"
                                                           action:@selector(handleQuit:)
                                                    keyEquivalent:@"q"];
         quitItem.target = gTrayDelegate;

@@ -1,0 +1,144 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"runtime"
+
+	"minikvm/internal/clip"
+	"minikvm/internal/input"
+	netchan "minikvm/internal/net"
+	"minikvm/internal/proto"
+	"minikvm/internal/tray"
+)
+
+func (a *miniKVMApp) startClientCore(masterIP string) error {
+	if runtime.GOOS == "darwin" {
+		if !input.CheckAccessibility(true) {
+			a.addLog("[提示] macOS 尚未授予「辅助功能」权限，请在系统设置中勾选 MiniKVM 后重启")
+		}
+	}
+
+	ctx, cancel := context.WithCancel(a.rootCtx)
+	injector := input.NewClientInjector()
+
+	a.mu.Lock()
+	compName := a.computerName
+	sv := a.settings
+	a.mu.Unlock()
+
+	udpListen := fmt.Sprintf(":%d", a.cfg.Network.UDPPort)
+	httpListen := fmt.Sprintf(":%d", a.cfg.Network.HTTPPort)
+	localIP := netchan.DetectOutboundIP(masterIP)
+	publicHTTPHost := fmt.Sprintf("%s:%d", localIP, a.cfg.Network.HTTPPort)
+	masterTCP := fmt.Sprintf("%s:%d", masterIP, a.cfg.Network.TCPPort)
+
+	tcpClient := netchan.NewControlClient(
+		masterTCP,
+		compName,
+		a.cfg.Device.SharedSecret,
+		a.cfg.Network.UDPPort,
+		a.cfg.Network.HTTPPort,
+		a.cfg.Network.HeartbeatSec,
+	)
+
+	injector.SetOnReturnEdge(func(normY float64) {
+		_ = tcpClient.SendJSON(proto.PacketReturnEdge, proto.ReturnEdgeEvent{NormY: normY})
+	})
+
+	fileSrv := netchan.NewFileServer(httpListen, publicHTTPHost, a.cfg.Network.FileRateLimitMBps)
+	clipMgr := clip.NewManager(
+		compName,
+		sv.ClipboardMaxMB,
+		a.cfg.Clipboard.PollIntervalMs,
+		a.cfg.Clipboard.DownloadDir,
+		fileSrv,
+		func(ev proto.ClipSyncEvent) {
+			if err := tcpClient.SendJSON(proto.PacketClipSync, ev); err != nil {
+				a.addLog("发送剪贴板同步失败: %v", err)
+			}
+		},
+	)
+	clipMgr.SetEnabled(sv.ClipboardEnabled)
+
+	a.mu.Lock()
+	a.svcCancel = cancel
+	a.clipMgr = clipMgr
+	a.running = true
+	a.statusText = fmt.Sprintf("MiniKVM 客户端正在运行 (连接到 %s)", masterIP)
+	a.mu.Unlock()
+
+	mouseRecv := netchan.NewMouseReceiver(udpListen)
+	go func() {
+		if err := mouseRecv.Serve(ctx, func(dx, dy int16) {
+			injector.MoveRelative(dx, dy)
+		}); err != nil && ctx.Err() == nil {
+			a.addLog("UDP 鼠标接收错误: %v", err)
+		}
+	}()
+	go func() {
+		if err := fileSrv.Serve(ctx); err != nil && ctx.Err() == nil {
+			a.addLog("HTTP 文件服务错误: %v", err)
+		}
+	}()
+	go clipMgr.Run(ctx)
+
+	go func() {
+		tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
+			switch ptype {
+			case proto.PacketMouseButton:
+				var ev proto.MouseButtonEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					injector.MouseButton(ev)
+				}
+			case proto.PacketMouseWheel:
+				var ev proto.MouseWheelEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					injector.MouseWheel(ev)
+				}
+			case proto.PacketKeyEvent:
+				var ev proto.KeyEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					if ev.Down && ev.MacKeyCode == input.MacKeyV && (ev.Modifiers&proto.ModCommand) != 0 {
+						if paths, err := clipMgr.PullPendingFiles(ctx); err != nil {
+							a.addLog("按需拉取文件失败: %v", err)
+						} else if len(paths) > 0 {
+							a.addLog("已拉取 %d 个远程文件准备粘贴", len(paths))
+						}
+					}
+					injector.KeyEvent(ev)
+				}
+			case proto.PacketMediaKey:
+				var ev proto.MediaKeyEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					injector.MediaKey(ev)
+				}
+			case proto.PacketFocusSwitch:
+				var ev proto.FocusSwitchEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					if ev.Active {
+						injector.OnFocusEnter(ev.MasterEdge, ev.EntryNormY, ev.ViaHotkey)
+						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s -> %s) — 控制中", compName, masterIP))
+					} else {
+						injector.OnFocusLeave()
+						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s -> %s) — 待命", compName, masterIP))
+					}
+				}
+			case proto.PacketLockScreen:
+				a.addLog("收到主控端同步锁屏指令，立即锁屏")
+				injector.OnFocusLeave()
+				injector.LockScreen()
+			case proto.PacketClipSync:
+				var ev proto.ClipSyncEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					clipMgr.ApplyRemote(ev)
+				}
+			}
+		})
+	}()
+
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM 客户端 -> %s", masterIP))
+	a.addLog("正在连接服务器 %s (本机 IP: %s)...", masterTCP, localIP)
+	return nil
+}

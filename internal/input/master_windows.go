@@ -184,8 +184,9 @@ func (h *MasterHook) refreshScreenMetrics() {
 	h.vRight = int32(vLeft) + int32(vWidth) - 1
 	h.vBottom = int32(vTop) + int32(vHeight) - 1
 	h.vHeight = int32(vHeight)
-	h.anchorX = int32(vLeft) + int32(vWidth)/2
-	h.anchorY = int32(vTop) + int32(vHeight)/2
+	// Park the inactive Windows cursor at the very bottom-right pixel so the arrow hangs off-screen (invisible).
+	h.anchorX = h.vRight
+	h.anchorY = h.vBottom
 	h.mu.Unlock()
 }
 

@@ -6,6 +6,7 @@ package clip
 #cgo LDFLAGS: -framework AppKit -framework Foundation
 #include <stdlib.h>
 
+extern long long mk_pb_change_count(void);
 extern char* mk_pb_read_files(void);
 extern void* mk_pb_read_image_png(int *outLen);
 extern char* mk_pb_read_text(void);
@@ -21,6 +22,11 @@ import (
 
 	"minikvm/internal/proto"
 )
+
+// ClipboardSeq returns macOS NSPasteboard.changeCount to avoid unnecessary reads or echo loops.
+func ClipboardSeq() int64 {
+	return int64(C.mk_pb_change_count())
+}
 
 // ReadLocalClipboard reads NSPasteboardTypeFileURL, PNG/TIFF image, or text on macOS.
 func ReadLocalClipboard() (Snapshot, bool) {

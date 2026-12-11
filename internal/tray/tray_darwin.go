@@ -19,9 +19,20 @@ import (
 )
 
 var (
-	mu     sync.Mutex
-	onQuit func()
+	mu       sync.Mutex
+	onOpenUI func()
+	onQuit   func()
 )
+
+//export goTrayOnOpenUI
+func goTrayOnOpenUI() {
+	mu.Lock()
+	cb := onOpenUI
+	mu.Unlock()
+	if cb != nil {
+		go cb()
+	}
+}
 
 //export goTrayOnQuit
 func goTrayOnQuit() {
@@ -37,6 +48,7 @@ func goTrayOnQuit() {
 // It blocks until ctx is canceled or the user clicks Quit.
 func Run(ctx context.Context, opts Options) {
 	mu.Lock()
+	onOpenUI = opts.OnOpenUI
 	onQuit = opts.OnQuit
 	mu.Unlock()
 
@@ -51,7 +63,7 @@ func Run(ctx context.Context, opts Options) {
 	}
 	status := opts.Tooltip
 	if status == "" {
-		status = "MiniKVM Client"
+		status = "MiniKVM"
 	}
 
 	cTitle := C.CString(title)

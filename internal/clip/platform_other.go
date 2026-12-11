@@ -4,6 +4,8 @@ package clip
 
 import "minikvm/internal/proto"
 
+func ClipboardSeq() int64 { return 0 }
+
 func ReadLocalClipboard() (Snapshot, bool) {
 	return Snapshot{}, false
 }

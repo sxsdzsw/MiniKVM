@@ -2,6 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+long long mk_pb_change_count(void) {
+    @autoreleasepool {
+        return (long long)[[NSPasteboard generalPasteboard] changeCount];
+    }
+}
+
 char* mk_pb_read_files(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -69,12 +75,13 @@ char* mk_pb_read_text(void) {
 void mk_pb_write_text(const char* text) {
     @autoreleasepool {
         if (text == NULL) return;
+        NSString *str = [NSString stringWithUTF8String:text];
+        if (str == nil) return;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
-        NSString *str = [NSString stringWithUTF8String:text];
-        if (str != nil) {
-            [pb setString:str forType:NSPasteboardTypeString];
-        }
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        [item setString:str forType:NSPasteboardTypeString];
+        [pb writeObjects:@[item]];
     }
 }
 
@@ -84,7 +91,16 @@ void mk_pb_write_image_png(const void* data, int length) {
         NSData *nsData = [NSData dataWithBytes:data length:(NSUInteger)length];
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
-        [pb setData:nsData forType:NSPasteboardTypePNG];
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        [item setData:nsData forType:NSPasteboardTypePNG];
+        NSImage *img = [[NSImage alloc] initWithData:nsData];
+        if (img != nil) {
+            NSData *tiff = [img TIFFRepresentation];
+            if (tiff != nil) {
+                [item setData:tiff forType:NSPasteboardTypeTIFF];
+            }
+        }
+        [pb writeObjects:@[item]];
     }
 }
 

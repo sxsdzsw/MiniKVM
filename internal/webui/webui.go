@@ -15,32 +15,46 @@ type ClientView struct {
 }
 
 type SettingsView struct {
-	SwitchDelayMs int  `json:"switch_delay_ms"`
-	InvertScroll  bool `json:"invert_scroll"`
-	CtrlAsCmd     bool `json:"ctrl_as_cmd"`
-	KeyProbe      bool `json:"key_probe"`
+	SwitchDelayMs    int  `json:"switch_delay_ms"`
+	InvertScroll     bool `json:"invert_scroll"`
+	CtrlAsCmd        bool `json:"ctrl_as_cmd"`
+	ClipboardEnabled bool `json:"clipboard_enabled"`
+	ClipboardMaxMB   int  `json:"clipboard_max_mb"`
 }
 
 type StatusResponse struct {
-	MasterIP    string       `json:"master_ip"`
-	HTTPPort    int          `json:"http_port"`
-	ActiveFocus string       `json:"active_focus"` // "windows" or client ID
-	Clients     []ClientView `json:"clients"`
-	Settings    SettingsView `json:"settings"`
-	Logs        []string     `json:"logs"`
+	AppOS             string       `json:"app_os"` // "windows" or "darwin"
+	ComputerName      string       `json:"computer_name"`
+	Mode              string       `json:"mode"` // "server" or "client"
+	Running           bool         `json:"running"`
+	StatusText        string       `json:"status_text"`
+	MasterIP          string       `json:"master_ip"`
+	TargetServerIP    string       `json:"target_server_ip"`
+	AccessibilityOK   bool         `json:"accessibility_ok"`
+	HTTPPort          int          `json:"http_port"`
+	ActiveFocus       string       `json:"active_focus"` // "windows" or client ID
+	Clients           []ClientView `json:"clients"`
+	Settings          SettingsView `json:"settings"`
+	Logs              []string     `json:"logs"`
 }
 
 type Controller interface {
 	GetStatus() StatusResponse
+	SetComputerName(name string) error
+	SetMode(mode string) error
+	SetTargetServerIP(ip string) error
+	StartService() error
+	StopService() error
 	AssignEdge(clientID, edge string) error
 	SwapEdges()
+	ResetLayout()
 	UpdateSettings(s SettingsView)
 	FocusDevice(deviceID string)
 	LockAll()
 	ClearLogs()
 }
 
-// RegisterRoutes attaches the Deskflow-style desktop UI and REST API to an existing HTTP mux.
+// RegisterRoutes attaches the Deskflow-style unified desktop UI and REST API.
 func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -52,8 +66,88 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 	})
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ctrl.GetStatus())
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/name", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if err := ctrl.SetComputerName(req.Name); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/mode", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if err := ctrl.SetMode(req.Mode); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/target-ip", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			IP string `json:"ip"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if err := ctrl.SetTargetServerIP(req.IP); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := ctrl.StartService(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := ctrl.StopService(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, ctrl.GetStatus())
 	})
 
 	mux.HandleFunc("/api/layout", func(w http.ResponseWriter, r *http.Request) {
@@ -73,8 +167,7 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ctrl.GetStatus())
+		writeJSON(w, ctrl.GetStatus())
 	})
 
 	mux.HandleFunc("/api/swap", func(w http.ResponseWriter, r *http.Request) {
@@ -83,8 +176,16 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 			return
 		}
 		ctrl.SwapEdges()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ctrl.GetStatus())
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/reset-layout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		ctrl.ResetLayout()
+		writeJSON(w, ctrl.GetStatus())
 	})
 
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -98,8 +199,7 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 			return
 		}
 		ctrl.UpdateSettings(req)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ctrl.GetStatus())
+		writeJSON(w, ctrl.GetStatus())
 	})
 
 	mux.HandleFunc("/api/focus", func(w http.ResponseWriter, r *http.Request) {
@@ -115,8 +215,7 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 			return
 		}
 		ctrl.FocusDevice(req.DeviceID)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ctrl.GetStatus())
+		writeJSON(w, ctrl.GetStatus())
 	})
 
 	mux.HandleFunc("/api/lock-all", func(w http.ResponseWriter, r *http.Request) {
@@ -134,9 +233,13 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 			return
 		}
 		ctrl.ClearLogs()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(ctrl.GetStatus())
+		writeJSON(w, ctrl.GetStatus())
 	})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 const indexHTML = `<!doctype html>
@@ -147,395 +250,459 @@ const indexHTML = `<!doctype html>
 <title>MiniKVM</title>
 <style>
   :root {
-    --bg: #1c1e24;
-    --panel: #252830;
-    --panel-alt: #2d313b;
-    --border: #3a3f4b;
-    --text: #e6e9ef;
-    --muted: #9aa3b2;
-    --accent: #3b82f6;
-    --accent-soft: rgba(59,130,246,.16);
-    --green: #22c55e;
-    --red: #ef4444;
-    --amber: #f59e0b;
+    --win-bg: #ececec;
+    --card-bg: #e5e5e7;
+    --surface: #ffffff;
+    --border: #cdcfd4;
+    --border-light: #dfe1e6;
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --blue: #007aff;
+    --blue-hover: #0066d6;
+    --green: #28a745;
+    --red: #dc3545;
   }
   * { box-sizing: border-box; user-select: none; }
   html, body {
     margin: 0; padding: 0; height: 100%; overflow: hidden;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Microsoft YaHei", sans-serif;
-    background: var(--bg); color: var(--text); font-size: 13px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--win-bg); color: var(--text); font-size: 13px;
+    -webkit-font-smoothing: antialiased;
   }
   .app { display: flex; flex-direction: column; height: 100vh; }
 
-  /* Top Deskflow-style Toolbar */
-  .topbar {
+  /* Header strip (Deskflow main window top) */
+  .header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 14px 18px 10px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .brand-logo {
-    width: 28px; height: 28px; border-radius: 7px; background: linear-gradient(135deg,#2563eb,#0ea5e9);
-    display: grid; place-items: center; font-weight: 800; font-size: 13px; color: #fff;
+  .name-box { display: flex; align-items: center; gap: 8px; font-size: 13.5px; }
+  .name-val { font-weight: 600; color: var(--text); }
+  .icon-btn {
+    border: none; background: transparent; cursor: pointer; padding: 3px 5px;
+    border-radius: 5px; color: #4b5563; display: inline-flex; align-items: center; justify-content: center;
   }
-  .brand-title { font-weight: 700; font-size: 15px; letter-spacing: .2px; }
-  .role-badge {
-    font-size: 11px; padding: 2px 8px; border-radius: 999px;
-    background: rgba(34,197,94,.15); color: #86efac; border: 1px solid rgba(34,197,94,.35);
+  .icon-btn:hover { background: rgba(0,0,0,.07); color: var(--text); }
+  .ip-hint { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); cursor: pointer; }
+  .ip-hint code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px;
+    padding: 2px 6px; border-radius: 4px; background: rgba(0,0,0,.04);
   }
-  .ip-chip {
-    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
-    font-family: ui-monospace, Consolas, monospace; font-size: 12px; cursor: pointer;
-  }
-  .ip-chip:hover { border-color: var(--accent); }
-  .top-actions { display: flex; align-items: center; gap: 8px; }
+  .ip-hint:hover code { background: rgba(0,122,255,.12); color: var(--blue); }
 
-  /* Tabs */
-  .tabs {
-    display: flex; gap: 2px; padding: 0 16px; background: var(--panel);
-    border-bottom: 1px solid var(--border);
+  /* Mode panel (exact Deskflow rounded inset card) */
+  .mode-card {
+    margin: 0 14px 12px; padding: 18px 20px 16px;
+    background: var(--card-bg); border-radius: 8px;
   }
-  .tab {
-    padding: 8px 16px; cursor: pointer; color: var(--muted); font-weight: 500;
-    border-bottom: 2px solid transparent; transition: .15s;
+  .radio-row {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px;
   }
-  .tab:hover { color: var(--text); }
-  .tab.active { color: #93c5fd; border-bottom-color: var(--accent); }
+  .radio-opt {
+    display: flex; align-items: flex-start; gap: 9px; cursor: pointer; line-height: 1.45;
+  }
+  .radio-opt input[type=radio] {
+    margin-top: 3px; width: 15px; height: 15px; accent-color: var(--blue); cursor: pointer;
+  }
+  .action-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px;
+  }
+  .action-left, .action-right { display: flex; align-items: center; gap: 8px; }
 
-  /* Main workspace */
-  .workspace { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
-  .pane { display: none; flex-direction: column; gap: 12px; }
-  .pane.active { display: flex; }
-
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+  /* Native Desktop Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 28px; padding: 0 13px; border-radius: 6px; font-size: 13px; font-weight: 500;
+    background: var(--surface); color: var(--text);
+    border: 1px solid #c6c8ce; box-shadow: 0 1px 1px rgba(0,0,0,.05);
+    cursor: pointer; transition: background .12s;
   }
-  .card-head {
+  .btn:hover { background: #f8f9fa; }
+  .btn:active { background: #e9ecef; }
+  .btn.primary {
+    background: var(--blue); border-color: #006ce0; color: #fff;
+  }
+  .btn.primary:hover { background: var(--blue-hover); }
+  .btn.stop {
+    background: #fff; border-color: #e5a3a9; color: var(--red);
+  }
+  .btn.stop:hover { background: #fff5f5; }
+  .btn:disabled { opacity: .48; cursor: not-allowed; }
+
+  .text-input {
+    height: 28px; padding: 0 9px; border-radius: 5px; font-size: 13px;
+    background: var(--surface); color: var(--text); border: 1px solid #c6c8ce;
+    outline: none; width: 168px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  .text-input:focus { border-color: var(--blue); box-shadow: 0 0 0 2px rgba(0,122,255,.2); }
+
+  .perm-banner {
+    margin: 0 14px 10px; padding: 8px 12px; border-radius: 7px;
+    background: #fff3cd; border: 1px solid #f0d37a; color: #7c5600; font-size: 12px;
+    display: none;
+  }
+  .perm-banner.show { display: block; }
+
+  /* Divider + Log section */
+  .divider { height: 1px; background: var(--border); }
+  .log-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 10px 14px 10px; }
+  .log-header {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
+  }
+  .log-title { font-size: 13.5px; font-weight: 500; }
+  .log-tools { display: flex; align-items: center; gap: 4px; }
+  .log-box {
+    flex: 1; background: var(--surface); border: 1px solid var(--border);
+    padding: 8px 10px; overflow-y: auto; user-select: text;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; line-height: 1.5; color: #222;
+  }
+  .log-line { white-space: pre-wrap; word-break: break-all; }
+
+  /* Bottom Status Bar */
+  .statusbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 14px; border-top: 1px solid var(--border);
+    background: var(--win-bg); font-size: 12px; color: var(--text);
+  }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+  .status-dot.run { background: var(--green); }
+  .status-dot.idle { background: #9ca3af; }
+
+  /* Deskflow Server Configuration Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,.28);
+    display: none; align-items: center; justify-content: center; z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 620px; max-width: 94vw; height: 495px; max-height: 92vh;
+    background: var(--win-bg); border-radius: 10px; border: 1px solid #bdbec4;
+    box-shadow: 0 18px 44px rgba(0,0,0,.25);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .modal-titlebar {
+    text-align: center; padding: 10px 14px 8px; font-weight: 600; font-size: 13.5px;
+    border-bottom: 1px solid var(--border-light); background: #f2f2f3;
+  }
+  .seg-wrap { display: flex; justify-content: center; padding: 10px 0 8px; }
+  .segmented {
+    display: inline-flex; background: #dfe0e4; border-radius: 7px; padding: 2px;
+    border: 1px solid #cfd1d6;
+  }
+  .seg-btn {
+    border: none; background: transparent; padding: 4px 18px; border-radius: 5px;
+    font-size: 12.5px; font-weight: 500; color: var(--text); cursor: pointer;
+  }
+  .seg-btn.active { background: var(--blue); color: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+
+  .modal-body { flex: 1; overflow-y: auto; padding: 4px 16px 10px; }
+  .tab-pane { display: none; height: 100%; flex-direction: column; }
+  .tab-pane.active { display: flex; }
+
+  /* 5x3 Deskflow Screen Grid */
+  .grid-top {
     display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;
   }
-  .card-title { font-weight: 600; font-size: 13px; color: var(--text); }
-  .hint { color: var(--muted); font-size: 12px; }
-
-  /* Deskflow Screen Grid */
-  .grid-stage {
-    background: radial-gradient(circle, rgba(255,255,255,.06) 1px, transparent 1px);
-    background-size: 18px 18px;
-    background-color: #16181d;
-    border: 1px solid var(--border); border-radius: 10px;
-    padding: 18px 16px;
-    display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; align-items: stretch;
+  .trash-zone, .new-screen-box {
+    width: 52px; height: 44px; background: #e8e9ec; border: 1px solid var(--border);
+    border-radius: 5px; display: grid; place-items: center; transition: .12s;
   }
-  .drop-slot {
-    min-height: 152px; border-radius: 10px; border: 2px dashed #3a4050;
+  .trash-zone.drag-over { background: #fee2e2; border-color: var(--red); }
+  .grid-5x3 {
+    display: grid; grid-template-columns: repeat(5, 1fr); grid-template-rows: repeat(3, 86px);
+    background: var(--surface); border: 1px solid #b8bcc4;
+  }
+  .grid-cell {
+    border-right: 1px solid #e5e7eb; border-bottom: 1px solid #e5e7eb;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    padding: 12px; text-align: center; transition: .15s; position: relative;
+    position: relative; padding: 4px; transition: background .12s;
   }
-  .drop-slot.drag-over { border-color: var(--accent); background: var(--accent-soft); }
-  .drop-slot.occupied { border-style: solid; border-color: var(--border); background: var(--panel); }
-  .drop-slot.center-slot {
-    border-style: solid; border-color: #2563eb; background: linear-gradient(180deg,#1e293b,#1b2333);
+  .grid-cell:nth-child(5n) { border-right: none; }
+  .grid-cell:nth-child(n+11) { border-bottom: none; }
+  .grid-cell.droppable { background: #fafcff; }
+  .grid-cell.drag-over { background: #dbeafe; outline: 2px dashed var(--blue); outline-offset: -2px; }
+  .mon-tile {
+    display: flex; flex-direction: column; align-items: center; cursor: grab;
   }
-  .drop-slot.focused {
-    border-color: var(--green) !important;
-    box-shadow: 0 0 0 2px rgba(34,197,94,.28);
+  .mon-tile.fixed { cursor: pointer; }
+  .mon-tile span {
+    font-size: 11px; margin-top: 2px; max-width: 98px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
   }
-  .slot-tag {
-    position: absolute; top: 8px; left: 10px; font-size: 11px; color: var(--muted);
+  .unassigned-strip {
+    margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--muted); min-height: 28px;
   }
-  .monitor-svg { width: 52px; height: 42px; margin-bottom: 6px; }
-  .dev-name { font-weight: 700; font-size: 14px; margin-bottom: 2px; }
-  .dev-ip { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--muted); }
-  .status-line { display: flex; align-items: center; gap: 5px; font-size: 11px; margin-top: 6px; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-  .dot.on { background: var(--green); }
-  .dot.off { background: #64748b; }
-  .tile-draggable { cursor: grab; width: 100%; display: flex; flex-direction: column; align-items: center; }
-  .tile-draggable:active { cursor: grabbing; }
+  .mac-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); cursor: grab; font-size: 12px;
+  }
 
-  /* Unassigned / Connected Devices Bar */
-  .tray-bar {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-    padding: 10px 12px; background: #181a20; border: 1px dashed var(--border); border-radius: 8px;
-    min-height: 48px;
+  /* Shortcuts Tab */
+  .sc-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; height: 100%; }
+  .sc-list {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 5px;
+    padding: 8px; overflow-y: auto;
   }
-  .tray-bar.drag-over { border-color: var(--accent); background: var(--accent-soft); }
-  .client-chip {
-    display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px;
-    background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px;
-    cursor: grab;
-  }
-  .client-chip:hover { border-color: var(--accent); }
-
-  /* Buttons */
-  .btn {
-    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
-    padding: 5px 11px; border-radius: 6px; font-size: 12px; cursor: pointer; font-weight: 500;
-  }
-  .btn:hover { background: #363b47; border-color: #525969; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover { background: #2563eb; }
-  .btn.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.45); color: #fca5a5; }
-  .btn.danger:hover { background: rgba(239,68,68,.28); }
-  .btn.sm { padding: 3px 8px; font-size: 11px; }
-
-  /* Settings Grid */
-  .setting-row {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,.06);
-  }
-  .setting-row:last-child { border-bottom: none; }
-  .setting-desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
-  input[type=number] {
-    width: 78px; background: var(--bg); color: var(--text);
-    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; text-align: right;
-  }
-  input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
-
-  .shortcut-grid {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px;
-  }
-  .sc-item {
+  .sc-row {
     display: flex; justify-content: space-between; align-items: center;
-    padding: 7px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
-    font-size: 12px;
+    padding: 7px 6px; border-bottom: 1px solid #f0f1f4; font-size: 12.5px;
   }
+  .sc-row:last-child { border-bottom: none; }
   kbd {
-    background: var(--panel-alt); border: 1px solid #4b5263; border-radius: 4px;
+    background: #f3f4f6; border: 1px solid #d1d5db; border-radius: 4px;
     padding: 1px 6px; font-family: ui-monospace, Consolas, monospace; font-size: 11px;
   }
 
-  /* Deskflow-style Collapsible Log Drawer */
-  .log-drawer {
-    background: #14161b; border-top: 1px solid var(--border);
-    display: flex; flex-direction: column;
+  /* Advanced Tab */
+  .group-label { font-size: 12px; font-weight: 600; color: #374151; margin: 6px 0 4px; }
+  .group-box {
+    background: #e5e5e7; border-radius: 6px; padding: 10px 14px; margin-bottom: 10px;
+    display: flex; flex-direction: column; gap: 9px;
   }
-  .log-bar {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 7px 14px; background: var(--panel); cursor: pointer;
-    border-bottom: 1px solid var(--border);
+  .chk-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .chk-left { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .chk-left input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--blue); }
+  .num-in {
+    width: 74px; height: 24px; padding: 0 6px; border-radius: 4px;
+    border: 1px solid #c6c8ce; background: #fff; text-align: right; font-size: 12px;
   }
-  .log-body {
-    height: 145px; overflow-y: auto; padding: 8px 14px;
-    font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.55;
-    color: #cbd5e1; user-select: text;
-  }
-  .log-drawer.collapsed .log-body { display: none; }
-  .log-line { white-space: pre-wrap; word-break: break-all; }
-  .log-line.ok { color: #86efac; }
-  .log-line.focus { color: #93c5fd; }
-  .log-line.warn { color: #fcd34d; }
 
-  /* Status Footer */
-  .statusbar {
+  .modal-footer {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 5px 14px; background: #15171c; border-top: 1px solid var(--border);
-    font-size: 11px; color: var(--muted);
+    padding: 10px 16px; border-top: 1px solid var(--border-light); background: #f2f2f3;
   }
   .toast {
-    position: fixed; right: 16px; bottom: 38px; background: #1e293b; color: #e2e8f0;
-    border: 1px solid var(--accent); padding: 7px 14px; border-radius: 8px;
-    font-size: 12px; opacity: 0; pointer-events: none; transition: .2s;
+    position: fixed; right: 16px; bottom: 34px; background: #1d1d1f; color: #fff;
+    padding: 6px 12px; border-radius: 6px; font-size: 12px; opacity: 0; pointer-events: none; transition: .18s;
+    z-index: 99;
   }
-  .toast.show { opacity: 1; }
+  .toast.show { opacity: .94; }
 </style>
 </head>
 <body>
 <div class="app">
-  <!-- Top Bar -->
-  <div class="topbar">
-    <div class="brand">
-      <div class="brand-logo">MK</div>
-      <div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="brand-title">MiniKVM</span>
-          <span class="role-badge">服务端 (Windows Master)</span>
-        </div>
-      </div>
-      <div class="ip-chip" onclick="copyIP()" title="点击复制本机 IP 给 Mac 客户端使用">
-        <span>本机 IP:</span>
-        <strong id="masterIP">-</strong>
-        <span style="color:#60a5fa;">复制</span>
-      </div>
+  <!-- Header -->
+  <div class="header">
+    <div class="name-box">
+      <span>此计算机名称:</span>
+      <span class="name-val" id="computerName">-</span>
+      <button class="icon-btn" onclick="editName()" title="修改计算机名称">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      </button>
     </div>
-    <div class="top-actions">
-      <button class="btn" onclick="swapEdges()">⇄ 对调左右屏</button>
-      <button class="btn danger" onclick="lockAll()">🔒 三机同步锁屏</button>
+    <div class="ip-hint" onclick="copyIP()" title="点击复制本机局域网 IP">
+      <span>建议 IP:</span>
+      <code id="masterIP">-</code>
     </div>
   </div>
 
-  <!-- Tabs -->
-  <div class="tabs">
-    <div class="tab active" id="tab-layout" onclick="switchTab('layout')">屏幕布局与连接</div>
-    <div class="tab" id="tab-settings" onclick="switchTab('settings')">偏好设置与快捷键</div>
-  </div>
+  <!-- Mode Card -->
+  <div class="mode-card">
+    <div class="radio-row">
+      <label class="radio-opt">
+        <input type="radio" name="mode" value="server" id="radioServer" onchange="selectMode('server')" />
+        <span>使用此计算机的键盘和鼠标<br/><span style="color:#555;">(将此计算机设为服务器)</span></span>
+      </label>
+      <label class="radio-opt">
+        <input type="radio" name="mode" value="client" id="radioClient" onchange="selectMode('client')" />
+        <span>使用另一台计算机的鼠标和键盘<br/><span style="color:#555;">(将此计算机设为客户端)</span></span>
+      </label>
+    </div>
 
-  <!-- Main Workspace -->
-  <div class="workspace">
-    <!-- Pane 1: Deskflow-style Screen Arrangement -->
-    <div class="pane active" id="pane-layout">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title">屏幕相对位置（支持鼠标拖拽摆放，点击屏幕可立即切焦点）</div>
-            <div class="hint">将已连接的 Mac 拖放到 Windows 左侧或右侧，光标滑过边缘即可无缝穿梭</div>
-          </div>
-          <span class="hint" id="focusBadge">当前焦点：Windows</span>
-        </div>
-
-        <div class="grid-stage">
-          <div class="drop-slot" id="slot-left" ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event,'left')">
-            <span class="slot-tag">左侧屏幕</span>
-            <div class="hint">将 Mac 拖放到此处</div>
-          </div>
-
-          <div class="drop-slot center-slot" id="slot-center" onclick="focusDev('windows')" style="cursor:pointer;">
-            <span class="slot-tag">中间主屏</span>
-            <svg class="monitor-svg" viewBox="0 0 64 52" fill="none">
-              <rect x="4" y="4" width="56" height="36" rx="4" fill="#1e3a8a" stroke="#60a5fa" stroke-width="2.5"/>
-              <path d="M24 40 L20 48 H44 L40 40" fill="#3b82f6"/>
-            </svg>
-            <div class="dev-name">Windows (本机)</div>
-            <div class="dev-ip" id="centerIP">-</div>
-            <div class="status-line"><span class="dot on"></span><span>主控运行中</span></div>
-          </div>
-
-          <div class="drop-slot" id="slot-right" ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event,'right')">
-            <span class="slot-tag">右侧屏幕</span>
-            <div class="hint">将 Mac 拖放到此处</div>
-          </div>
-        </div>
-
-        <div style="margin-top:12px;">
-          <div class="hint" style="margin-bottom:6px;">已发现的 Mac 设备（拖到上方左/右框，或拖回此处取消边缘绑定）：</div>
-          <div class="tray-bar" id="clientTray" ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event,'none')">
-            <span class="hint">等待 Mac 客户端连接（在 Mac 端填入本机 IP 即可自动上线）...</span>
-          </div>
-        </div>
+    <!-- Server Action Bar -->
+    <div class="action-bar" id="serverBar">
+      <div class="action-left">
+        <button class="btn" onclick="openConfigModal()">⚙ 配置服务器</button>
+        <button class="btn" onclick="lockAll()" title="一键锁定全部已连接电脑">🔒 同步锁屏</button>
+      </div>
+      <div class="action-right">
+        <button class="btn primary" id="btnServerToggle" onclick="toggleRun()">▶ 启动</button>
       </div>
     </div>
 
-    <!-- Pane 2: Settings -->
-    <div class="pane" id="pane-settings">
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title">边缘切换与外设映射</div>
-          <button class="btn primary" onclick="saveSettings()">保存设置</button>
-        </div>
-
-        <div class="setting-row">
-          <div>
-            <div>边缘防误触延迟 (ms)</div>
-            <div class="setting-desc">0ms = 像双屏一样瞬间滑过；若容易误触可设为 80~150ms（上下 24px 角落已自动保护）</div>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;">
-            <button class="btn sm" onclick="setDelayPreset(0)">0ms</button>
-            <button class="btn sm" onclick="setDelayPreset(80)">80ms</button>
-            <button class="btn sm" onclick="setDelayPreset(150)">150ms</button>
-            <input id="switchDelay" type="number" min="0" max="1000" step="10" value="0" />
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div>
-            <div>滚轮方向反转 (Win → Mac 自然滚动)</div>
-            <div class="setting-desc">保持 Windows 与 macOS 滚轮方向体感一致</div>
-          </div>
-          <input id="invertScroll" type="checkbox" checked />
-        </div>
-
-        <div class="setting-row">
-          <div>
-            <div>Ctrl 映射为 Mac Command (MX Keys 适配)</div>
-            <div class="setting-desc">开启后在 Mac 上按 Ctrl+C / Ctrl+V 等同于 Cmd+C / Cmd+V</div>
-          </div>
-          <input id="ctrlAsCmd" type="checkbox" />
-        </div>
-
-        <div class="setting-row">
-          <div>
-            <div>启用按键探测日志</div>
-            <div class="setting-desc">调试罗技 MX Keys 顶部特殊功能键码时可临时开启</div>
-          </div>
-          <input id="keyProbe" type="checkbox" />
-        </div>
+    <!-- Client Action Bar -->
+    <div class="action-bar" id="clientBar" style="display:none;">
+      <div class="action-left">
+        <span>连接到:</span>
+        <input class="text-input" id="targetServerIP" placeholder="192.168.x.x" />
       </div>
-
-      <div class="card">
-        <div class="card-title" style="margin-bottom:6px;">快捷键与逃生舱</div>
-        <div class="shortcut-grid">
-          <div class="sc-item"><span>强制切回 Windows</span><kbd>Ctrl + Alt + Shift + 1</kbd></div>
-          <div class="sc-item"><span>切换至 Mac 1</span><kbd>Ctrl + Alt + Shift + 2</kbd></div>
-          <div class="sc-item"><span>切换至 Mac 2</span><kbd>Ctrl + Alt + Shift + 3</kbd></div>
-          <div class="sc-item"><span>三机同步锁屏</span><kbd>Win + L / 锁屏键</kbd></div>
-          <div class="sc-item"><span>Mac 区域截图</span><kbd>Win + Shift + S</kbd></div>
-          <div class="sc-item"><span>Mac 调度中心</span><kbd>Win + Tab</kbd></div>
-        </div>
+      <div class="action-right">
+        <button class="btn primary" id="btnClientToggle" onclick="toggleClientConnect()">连接</button>
       </div>
     </div>
   </div>
 
-  <!-- Deskflow-style Collapsible Log Drawer -->
-  <div class="log-drawer" id="logDrawer">
-    <div class="log-bar" onclick="toggleLog()">
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span id="logArrow">▼</span>
-        <strong>运行日志</strong>
-        <span class="hint" id="logCount">(0)</span>
-      </div>
-      <div style="display:flex;gap:6px;" onclick="event.stopPropagation()">
-        <button class="btn sm" onclick="copyLogs()">复制日志</button>
-        <button class="btn sm" onclick="clearLogs()">清空</button>
+  <!-- macOS Accessibility Warning -->
+  <div class="perm-banner" id="permBanner">
+    ⚠️ 尚未授予 macOS「辅助功能」权限，鼠标与键盘将被系统拦截。请打开「系统设置 → 隐私与安全性 → 辅助功能」勾选 MiniKVM 后重启应用。
+  </div>
+
+  <div class="divider"></div>
+
+  <!-- Log Section -->
+  <div class="log-wrap">
+    <div class="log-header">
+      <span class="log-title">日志</span>
+      <div class="log-tools">
+        <button class="icon-btn" onclick="copyLogs()" title="复制日志">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+        <button class="icon-btn" onclick="clearLogs()" title="清空日志">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="m9 9 6 6M15 9l-6 6"/></svg>
+        </button>
       </div>
     </div>
-    <div class="log-body" id="logBox"></div>
+    <div class="log-box" id="logBox"></div>
   </div>
 
   <!-- Bottom Status Bar -->
   <div class="statusbar">
-    <span id="statusSummary">MiniKVM 就绪 · 端口 TCP 24800 / UDP 24801 / HTTP 24802</span>
-    <span>关闭窗口后程序仍在右下角托盘运行</span>
+    <div><span class="status-dot idle" id="statusDot"></span><span id="statusText">MiniKVM 未在运行</span></div>
+    <div id="statusRight" style="color:#6e6e73;"></div>
+  </div>
+</div>
+
+<!-- Deskflow-style Server Configuration Modal -->
+<div class="modal-backdrop" id="configModal">
+  <div class="modal">
+    <div class="modal-titlebar">服务器配置</div>
+    <div class="seg-wrap">
+      <div class="segmented">
+        <button class="seg-btn active" id="seg-computers" onclick="switchModalTab('computers')">计算机</button>
+        <button class="seg-btn" id="seg-hotkeys" onclick="switchModalTab('hotkeys')">快捷键</button>
+        <button class="seg-btn" id="seg-advanced" onclick="switchModalTab('advanced')">高级</button>
+      </div>
+    </div>
+
+    <div class="modal-body">
+      <!-- Tab 1: 计算机 (5x3 Grid) -->
+      <div class="tab-pane active" id="mpane-computers">
+        <div class="grid-top">
+          <div class="trash-zone" title="将显示器拖到此处取消边缘绑定"
+               ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event,'none')">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#374151" stroke-width="1.8"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>
+          </div>
+          <div style="font-size:12.5px;color:#333;">通过将计算机显示器拖动到所需位置来配置布局。</div>
+          <div class="new-screen-box" title="已连接的客户端会自动出现在下方">
+            <svg width="28" height="24" viewBox="0 0 64 52" fill="none"><rect x="4" y="4" width="56" height="36" rx="3" fill="url(#mg)" stroke="#334155" stroke-width="3"/><path d="M24 40 L20 48 H44 L40 40" fill="#94a3b8"/><defs><linearGradient id="mg" x1="0" y1="0" x2="64" y2="40"><stop stop-color="#86efac"/><stop offset=".5" stop-color="#38bdf8"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs></svg>
+          </div>
+        </div>
+
+        <div class="grid-5x3" id="grid5x3"></div>
+
+        <div class="unassigned-strip" id="unassignedStrip"></div>
+      </div>
+
+      <!-- Tab 2: 快捷键 -->
+      <div class="tab-pane" id="mpane-hotkeys">
+        <div class="sc-cols">
+          <div style="display:flex;flex-direction:column;">
+            <div class="group-label">切屏与同步控制</div>
+            <div class="sc-list">
+              <div class="sc-row"><span>强制切回 Windows</span><kbd>Ctrl+Alt+Shift+1</kbd></div>
+              <div class="sc-row"><span>切换至 Mac 1</span><kbd>Ctrl+Alt+Shift+2</kbd></div>
+              <div class="sc-row"><span>切换至 Mac 2</span><kbd>Ctrl+Alt+Shift+3</kbd></div>
+              <div class="sc-row"><span>三机同步锁屏</span><kbd>Win+L / 锁屏键</kbd></div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;">
+            <div class="group-label">MX Keys 跨系统映射 (Win → Mac)</div>
+            <div class="sc-list">
+              <div class="sc-row"><span>区域截图</span><kbd>Win+Shift+S</kbd></div>
+              <div class="sc-row"><span>调度中心</span><kbd>Win+Tab</kbd></div>
+              <div class="sc-row"><span>表情符号面板</span><kbd>Win + .</kbd></div>
+              <div class="sc-row"><span>顶部音量/媒体键</span><kbd>自动直通</kbd></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: 高级 -->
+      <div class="tab-pane" id="mpane-advanced">
+        <div class="group-label">杂项</div>
+        <div class="group-box">
+          <div class="chk-row">
+            <label class="chk-left"><input type="checkbox" id="chkClipEnabled" /><span>启用剪贴板共享（文字 / 截图 / 文件按需拉取）</span></label>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span>限制为:</span>
+              <input type="number" class="num-in" id="inClipMaxMB" min="1" max="100" value="10" />
+              <span>MB</span>
+            </div>
+          </div>
+          <div class="chk-row">
+            <label class="chk-left"><input type="checkbox" id="chkInvertScroll" /><span>滚轮方向反转 (Win → Mac 自然滚动)</span></label>
+          </div>
+          <div class="chk-row">
+            <label class="chk-left"><input type="checkbox" id="chkCtrlAsCmd" /><span>Ctrl 映射为 Mac Command (罗技 MX Keys 适配)</span></label>
+          </div>
+        </div>
+
+        <div class="group-label">切换</div>
+        <div class="group-box">
+          <div class="chk-row">
+            <label class="chk-left">
+              <input type="checkbox" id="chkWaitSwitch" onchange="onWaitToggle()" />
+              <span>等待后切换（不勾选则为 0ms 像双屏一样直接滑过）</span>
+            </label>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <input type="number" class="num-in" id="inSwitchDelay" min="10" max="1000" step="10" value="120" />
+              <span>毫秒</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-footer">
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="resetLayout()">重置</button>
+        <button class="btn" onclick="swapEdges()">对调左右</button>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="closeConfigModal()">取消</button>
+        <button class="btn primary" onclick="saveModalAndClose()">保存</button>
+      </div>
+    </div>
   </div>
 </div>
 
 <div class="toast" id="toast"></div>
 
 <script>
-let settingsLoaded = false;
-let lastStatus = null;
-let draggingClientId = null;
+let state = null;
+let draggingId = null;
+let ipDirty = false;
+let settingsSynced = false;
 
-function showToast(msg) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2000);
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2000);
 }
 
-function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
-  document.querySelectorAll('.pane').forEach(el => el.classList.remove('active'));
-  document.getElementById('tab-' + name).classList.add('active');
-  document.getElementById('pane-' + name).classList.add('active');
-}
-
-function toggleLog() {
-  const d = document.getElementById('logDrawer');
-  d.classList.toggle('collapsed');
-  document.getElementById('logArrow').textContent = d.classList.contains('collapsed') ? '▶' : '▼';
-}
-
-function setDelayPreset(v) {
-  document.getElementById('switchDelay').value = v;
+function monitorSVG(isServer, online) {
+  const g1 = isServer ? '#60a5fa' : (online ? '#86efac' : '#cbd5e1');
+  const g2 = isServer ? '#2563eb' : (online ? '#38bdf8' : '#94a3b8');
+  return '<svg width="46" height="38" viewBox="0 0 64 52" fill="none">' +
+    '<rect x="5" y="4" width="54" height="34" rx="3" fill="' + g2 + '" fill-opacity=".22" stroke="' + (online ? '#334155' : '#94a3b8') + '" stroke-width="3"/>' +
+    '<polygon points="8,7 56,7 36,35 8,35" fill="' + g1 + '" fill-opacity=".55"/>' +
+    '<polygon points="56,7 56,35 28,35" fill="' + g2 + '" fill-opacity=".55"/>' +
+    '<path d="M25 38 L22 47 H42 L39 38" fill="#9ca3af"/>' +
+    '</svg>';
 }
 
 function copyIP() {
-  if (!lastStatus) return;
-  navigator.clipboard.writeText(lastStatus.master_ip).then(() => showToast('已复制 IP: ' + lastStatus.master_ip));
+  if (!state) return;
+  navigator.clipboard.writeText(state.master_ip).then(() => toast('已复制 IP: ' + state.master_ip));
 }
 
 function copyLogs() {
-  if (!lastStatus || !lastStatus.logs) return;
-  navigator.clipboard.writeText(lastStatus.logs.join('\n')).then(() => showToast('已复制运行日志'));
+  if (!state || !state.logs) return;
+  navigator.clipboard.writeText(state.logs.join('\n')).then(() => toast('已复制日志'));
 }
 
 async function clearLogs() {
@@ -543,26 +710,53 @@ async function clearLogs() {
   refresh();
 }
 
-async function assignEdge(id, edge) {
-  await fetch('/api/layout', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ client_id: id, edge })
+async function editName() {
+  if (!state) return;
+  const next = prompt('输入此计算机名称：', state.computer_name);
+  if (!next || next.trim() === '' || next.trim() === state.computer_name) return;
+  await fetch('/api/name', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ name: next.trim() })
   });
-  showToast('屏幕布局已更新');
+  toast('名称已更新');
   refresh();
 }
 
-async function swapEdges() {
-  await fetch('/api/swap', { method: 'POST' });
-  showToast('已对调左右屏幕');
+async function selectMode(mode) {
+  const res = await fetch('/api/mode', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ mode })
+  });
+  if (!res.ok) {
+    toast(await res.text());
+  }
   refresh();
 }
 
-async function focusDev(id) {
-  await fetch('/api/focus', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ device_id: id })
+async function toggleRun() {
+  if (!state) return;
+  const ep = state.running ? '/api/stop' : '/api/start';
+  const res = await fetch(ep, { method: 'POST' });
+  if (!res.ok) toast(await res.text());
+  refresh();
+}
+
+async function toggleClientConnect() {
+  if (!state) return;
+  if (state.running) {
+    await fetch('/api/stop', { method: 'POST' });
+    refresh();
+    return;
+  }
+  const ip = document.getElementById('targetServerIP').value.trim();
+  if (!ip) { toast('请先输入服务器 IP'); return; }
+  await fetch('/api/target-ip', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ ip })
   });
+  ipDirty = false;
+  const res = await fetch('/api/start', { method: 'POST' });
+  if (!res.ok) toast(await res.text());
   refresh();
 }
 
@@ -570,24 +764,83 @@ async function lockAll() {
   await fetch('/api/lock-all', { method: 'POST' });
 }
 
-async function saveSettings() {
+function openConfigModal() {
+  syncModalSettings();
+  document.getElementById('configModal').classList.add('open');
+}
+function closeConfigModal() {
+  document.getElementById('configModal').classList.remove('open');
+}
+function switchModalTab(name) {
+  document.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  document.getElementById('seg-' + name).classList.add('active');
+  document.getElementById('mpane-' + name).classList.add('active');
+}
+
+function onWaitToggle() {
+  const checked = document.getElementById('chkWaitSwitch').checked;
+  document.getElementById('inSwitchDelay').disabled = !checked;
+}
+
+function syncModalSettings() {
+  if (!state || !state.settings) return;
+  const s = state.settings;
+  document.getElementById('chkClipEnabled').checked = s.clipboard_enabled;
+  document.getElementById('inClipMaxMB').value = s.clipboard_max_mb || 10;
+  document.getElementById('chkInvertScroll').checked = s.invert_scroll;
+  document.getElementById('chkCtrlAsCmd').checked = s.ctrl_as_cmd;
+  const waitOn = s.switch_delay_ms > 0;
+  document.getElementById('chkWaitSwitch').checked = waitOn;
+  document.getElementById('inSwitchDelay').value = waitOn ? s.switch_delay_ms : 120;
+  document.getElementById('inSwitchDelay').disabled = !waitOn;
+}
+
+async function saveModalAndClose() {
+  const waitOn = document.getElementById('chkWaitSwitch').checked;
+  const delayMs = waitOn ? Math.max(10, parseInt(document.getElementById('inSwitchDelay').value || '120', 10)) : 0;
   const payload = {
-    switch_delay_ms: parseInt(document.getElementById('switchDelay').value || '0', 10),
-    invert_scroll: document.getElementById('invertScroll').checked,
-    ctrl_as_cmd: document.getElementById('ctrlAsCmd').checked,
-    key_probe: document.getElementById('keyProbe').checked
+    switch_delay_ms: delayMs,
+    invert_scroll: document.getElementById('chkInvertScroll').checked,
+    ctrl_as_cmd: document.getElementById('chkCtrlAsCmd').checked,
+    clipboard_enabled: document.getElementById('chkClipEnabled').checked,
+    clipboard_max_mb: Math.max(1, parseInt(document.getElementById('inClipMaxMB').value || '10', 10))
   };
   await fetch('/api/settings', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(payload)
   });
-  showToast('设置已保存并立即生效');
+  closeConfigModal();
+  toast('配置已保存');
   refresh();
 }
 
-function onDragStart(ev, clientId) {
-  draggingClientId = clientId;
-  ev.dataTransfer.setData('text/plain', clientId);
+async function assignEdge(id, edge) {
+  await fetch('/api/layout', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ client_id: id, edge })
+  });
+  refresh();
+}
+async function swapEdges() {
+  await fetch('/api/swap', { method: 'POST' });
+  refresh();
+}
+async function resetLayout() {
+  await fetch('/api/reset-layout', { method: 'POST' });
+  refresh();
+}
+async function focusDev(id) {
+  await fetch('/api/focus', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ device_id: id })
+  });
+  refresh();
+}
+
+function onDragStart(ev, id) {
+  draggingId = id;
+  ev.dataTransfer.setData('text/plain', id);
 }
 function onDragOver(ev) {
   ev.preventDefault();
@@ -599,92 +852,101 @@ function onDragLeave(ev) {
 function onDrop(ev, edge) {
   ev.preventDefault();
   ev.currentTarget.classList.remove('drag-over');
-  const id = ev.dataTransfer.getData('text/plain') || draggingClientId;
-  draggingClientId = null;
+  const id = ev.dataTransfer.getData('text/plain') || draggingId;
+  draggingId = null;
   if (id) assignEdge(id, edge);
 }
 
-function monitorSVG(online) {
-  const fill = online ? '#1e293b' : '#181a20';
-  const stroke = online ? '#38bdf8' : '#475569';
-  return '<svg class="monitor-svg" viewBox="0 0 64 52" fill="none">' +
-    '<rect x="4" y="4" width="56" height="36" rx="4" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2.5"/>' +
-    '<path d="M24 40 L20 48 H44 L40 40" fill="' + stroke + '"/>' +
-    '</svg>';
-}
-
-function renderSlot(slotEl, label, client, activeFocus) {
-  slotEl.className = 'drop-slot' + (client ? ' occupied' : '') + (client && activeFocus === client.id ? ' focused' : '');
-  if (!client) {
-    slotEl.innerHTML = '<span class="slot-tag">' + label + '</span><div class="hint">将 Mac 拖放到此处</div>';
-    return;
-  }
-  const st = client.online ? '<span class="dot on"></span><span>在线</span>' : '<span class="dot off"></span><span>离线</span>';
-  slotEl.innerHTML =
-    '<span class="slot-tag">' + label + '</span>' +
-    '<div class="tile-draggable" draggable="true" ondragstart="onDragStart(event,\'' + client.id + '\')" onclick="focusDev(\'' + client.id + '\')">' +
-      monitorSVG(client.online) +
-      '<div class="dev-name">' + client.name + '</div>' +
-      '<div class="dev-ip">' + client.host + '</div>' +
-      '<div class="status-line">' + st + ' · Slot ' + client.slot + '</div>' +
-    '</div>';
-}
-
-function render(s) {
-  lastStatus = s;
-  document.getElementById('masterIP').textContent = s.master_ip;
-  document.getElementById('centerIP').textContent = s.master_ip;
-  document.getElementById('focusBadge').textContent = '当前焦点：' + (s.active_focus === 'windows' ? 'Windows (本机)' : s.active_focus);
-
-  const center = document.getElementById('slot-center');
-  center.classList.toggle('focused', s.active_focus === 'windows');
-
+function renderGrid5x3(s) {
+  const grid = document.getElementById('grid5x3');
   const leftC = (s.clients || []).find(c => c.edge === 'left');
   const rightC = (s.clients || []).find(c => c.edge === 'right');
-  renderSlot(document.getElementById('slot-left'), '左侧屏幕', leftC, s.active_focus);
-  renderSlot(document.getElementById('slot-right'), '右侧屏幕', rightC, s.active_focus);
 
-  const tray = document.getElementById('clientTray');
-  const list = s.clients || [];
-  if (list.length === 0) {
-    tray.innerHTML = '<span class="hint">等待 Mac 客户端连接（在 Mac 端填入 ' + s.master_ip + ' 即可自动上线）...</span>';
+  let html = '';
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 5; col++) {
+      if (row === 1 && col === 2) {
+        html += '<div class="grid-cell" onclick="focusDev(\'windows\')" title="本机主屏">' +
+          '<div class="mon-tile fixed">' + monitorSVG(true, true) + '<span>' + s.computer_name + '</span></div></div>';
+      } else if (row === 1 && col === 1) {
+        html += '<div class="grid-cell droppable" ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event,\'left\')">' +
+          (leftC ? '<div class="mon-tile" draggable="true" ondragstart="onDragStart(event,\'' + leftC.id + '\')" onclick="focusDev(\'' + leftC.id + '\')">' +
+            monitorSVG(false, leftC.online) + '<span>' + leftC.name + '</span></div>'
+          : '<span style="font-size:11px;color:#b0b5be;">左侧</span>') + '</div>';
+      } else if (row === 1 && col === 3) {
+        html += '<div class="grid-cell droppable" ondragover="onDragOver(event)" ondragleave="onDragLeave(event)" ondrop="onDrop(event,\'right\')">' +
+          (rightC ? '<div class="mon-tile" draggable="true" ondragstart="onDragStart(event,\'' + rightC.id + '\')" onclick="focusDev(\'' + rightC.id + '\')">' +
+            monitorSVG(false, rightC.online) + '<span>' + rightC.name + '</span></div>'
+          : '<span style="font-size:11px;color:#b0b5be;">右侧</span>') + '</div>';
+      } else {
+        html += '<div class="grid-cell"></div>';
+      }
+    }
+  }
+  grid.innerHTML = html;
+
+  const strip = document.getElementById('unassignedStrip');
+  const clients = s.clients || [];
+  if (clients.length === 0) {
+    strip.innerHTML = '<span>等待 Mac 客户端连接（在 Mac 客户端填写 ' + s.master_ip + ' 即可自动出现）</span>';
   } else {
-    tray.innerHTML = list.map(c => {
-      const edgeText = c.edge === 'left' ? '在左侧' : (c.edge === 'right' ? '在右侧' : '未分配');
-      return '<div class="client-chip" draggable="true" ondragstart="onDragStart(event,\'' + c.id + '\')">' +
-        '<span class="dot ' + (c.online ? 'on' : 'off') + '"></span>' +
-        '<strong>' + c.name + '</strong>' +
-        '<span class="hint">(' + edgeText + ')</span>' +
-        '<button class="btn sm" onclick="assignEdge(\'' + c.id + '\',\'left\')">放左侧</button>' +
-        '<button class="btn sm" onclick="assignEdge(\'' + c.id + '\',\'right\')">放右侧</button>' +
-      '</div>';
-    }).join('');
+    strip.innerHTML = '<span>已连接设备：</span>' + clients.map(c =>
+      '<div class="mac-pill" draggable="true" ondragstart="onDragStart(event,\'' + c.id + '\')">' +
+        '<span class="status-dot ' + (c.online ? 'run' : 'idle') + '" style="margin:0;"></span>' +
+        '<span>' + c.name + '</span>' +
+      '</div>'
+    ).join('');
+  }
+}
+
+document.getElementById('targetServerIP').addEventListener('input', () => { ipDirty = true; });
+
+function render(s) {
+  state = s;
+  document.getElementById('computerName').textContent = s.computer_name;
+  document.getElementById('masterIP').textContent = s.master_ip || '-';
+
+  document.getElementById('radioServer').checked = s.mode === 'server';
+  document.getElementById('radioClient').checked = s.mode === 'client';
+  document.getElementById('serverBar').style.display = s.mode === 'server' ? 'flex' : 'none';
+  document.getElementById('clientBar').style.display = s.mode === 'client' ? 'flex' : 'none';
+
+  const btnSrv = document.getElementById('btnServerToggle');
+  btnSrv.textContent = s.running ? '■ 停止' : '▶ 启动';
+  btnSrv.className = s.running ? 'btn stop' : 'btn primary';
+
+  const btnCli = document.getElementById('btnClientToggle');
+  btnCli.textContent = s.running ? '断开' : '连接';
+  btnCli.className = s.running ? 'btn stop' : 'btn primary';
+
+  const ipEl = document.getElementById('targetServerIP');
+  if (!ipDirty && document.activeElement !== ipEl) {
+    ipEl.value = s.target_server_ip || '';
+  }
+  ipEl.disabled = s.running;
+
+  const permBanner = document.getElementById('permBanner');
+  permBanner.classList.toggle('show', s.app_os === 'darwin' && s.mode === 'client' && !s.accessibility_ok);
+
+  document.getElementById('statusDot').className = 'status-dot ' + (s.running ? 'run' : 'idle');
+  document.getElementById('statusText').textContent = s.status_text || (s.running ? 'MiniKVM 正在运行' : 'MiniKVM 未在运行');
+  if (s.mode === 'server' && s.running) {
+    document.getElementById('statusRight').textContent = '当前焦点: ' + (s.active_focus === 'windows' ? s.computer_name : s.active_focus);
+  } else {
+    document.getElementById('statusRight').textContent = '';
   }
 
-  if (!settingsLoaded && s.settings) {
-    document.getElementById('switchDelay').value = s.settings.switch_delay_ms;
-    document.getElementById('invertScroll').checked = !!s.settings.invert_scroll;
-    document.getElementById('ctrlAsCmd').checked = !!s.settings.ctrl_as_cmd;
-    document.getElementById('keyProbe').checked = !!s.settings.key_probe;
-    settingsLoaded = true;
+  renderGrid5x3(s);
+  if (!settingsSynced) {
+    syncModalSettings();
+    settingsSynced = true;
   }
 
-  const logs = s.logs || [];
-  document.getElementById('logCount').textContent = '(' + logs.length + ' 条)';
   const lb = document.getElementById('logBox');
   const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
-  lb.innerHTML = logs.map(line => {
-    let cls = 'log-line';
-    if (line.includes('已重新连接') || line.includes('已自动注册') || line.includes('已启动')) cls += ' ok';
-    else if (line.includes('焦点切换') || line.includes('焦点切回')) cls += ' focus';
-    else if (line.includes('断开') || line.includes('失败') || line.includes('错误')) cls += ' warn';
-    return '<div class="' + cls + '">' + line.replace(/</g, '&lt;') + '</div>';
-  }).join('');
+  const logs = s.logs || [];
+  lb.innerHTML = logs.map(line => '<div class="log-line">' + line.replace(/</g, '&lt;') + '</div>').join('');
   if (atBottom) lb.scrollTop = lb.scrollHeight;
-
-  const onlineCnt = list.filter(c => c.online).length;
-  document.getElementById('statusSummary').textContent =
-    '在线 Mac: ' + onlineCnt + '/' + list.length + ' · 边缘延迟: ' + (s.settings ? s.settings.switch_delay_ms : 0) + 'ms · TCP 24800 / UDP 24801';
 }
 
 async function refresh() {

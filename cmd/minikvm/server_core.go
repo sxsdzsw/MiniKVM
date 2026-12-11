@@ -1,0 +1,386 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"minikvm/internal/clip"
+	"minikvm/internal/config"
+	"minikvm/internal/input"
+	netchan "minikvm/internal/net"
+	"minikvm/internal/proto"
+	"minikvm/internal/tray"
+)
+
+func (a *miniKVMApp) startServerCore() error {
+	ctx, cancel := context.WithCancel(a.rootCtx)
+
+	tcpAddr := fmt.Sprintf(":%d", a.cfg.Network.TCPPort)
+	httpAddr := fmt.Sprintf(":%d", a.cfg.Network.HTTPPort)
+	publicHTTPHost := fmt.Sprintf("%s:%d", a.lanIP, a.cfg.Network.HTTPPort)
+
+	tcpSrv := netchan.NewControlServer(tcpAddr, a.cfg.Device.SharedSecret)
+	fileSrv := netchan.NewFileServer(httpAddr, publicHTTPHost, a.cfg.Network.FileRateLimitMBps)
+	mouseUDP, err := netchan.NewMouseCoalescer(time.Duration(a.cfg.Network.MouseCoalesceMs) * time.Millisecond)
+	if err != nil {
+		cancel()
+		return fmt.Errorf("初始化 UDP 鼠标通道失败: %w", err)
+	}
+
+	a.mu.Lock()
+	sv := a.settings
+	compName := a.computerName
+	a.mu.Unlock()
+
+	clipMgr := clip.NewManager(
+		compName,
+		sv.ClipboardMaxMB,
+		a.cfg.Clipboard.PollIntervalMs,
+		a.cfg.Clipboard.DownloadDir,
+		fileSrv,
+		func(ev proto.ClipSyncEvent) {
+			tcpSrv.BroadcastJSON(ev.OriginDeviceID, proto.PacketClipSync, ev)
+		},
+	)
+	clipMgr.SetEnabled(sv.ClipboardEnabled)
+
+	hook := input.NewMasterHook(sv.CtrlAsCmd, input.MasterCallbacks{
+		OnEscapeSlot: a.handleSlot,
+		OnEdgeHit: func(edge string, normY float64) {
+			if ep, ok := a.clientByEdge(edge); ok {
+				a.switchToClient(ep, edge, normY, false)
+			}
+		},
+		OnLockAll: func() {
+			a.lockAllDevices(false, "lock_hotkey")
+		},
+		OnLocalPaste: func() {
+			if paths, err := clipMgr.PullPendingFiles(ctx); err != nil {
+				a.addLog("按需拉取文件失败: %v", err)
+			} else if len(paths) > 0 {
+				a.addLog("已拉取 %d 个远程文件准备粘贴", len(paths))
+			}
+		},
+		OnMouseMove: func(dx, dy int32) {
+			mouseUDP.AddDelta(dx, dy)
+		},
+		OnMouseButton: func(ev proto.MouseButtonEvent) {
+			if peer, ok := a.activePeer(); ok {
+				_ = peer.SendJSON(proto.PacketMouseButton, ev)
+			}
+		},
+		OnMouseWheel: func(ev proto.MouseWheelEvent) {
+			a.mu.Lock()
+			inv := a.settings.InvertScroll
+			a.mu.Unlock()
+			if inv {
+				ev.DY = -ev.DY
+				ev.DX = -ev.DX
+			}
+			if peer, ok := a.activePeer(); ok {
+				_ = peer.SendJSON(proto.PacketMouseWheel, ev)
+			}
+		},
+		OnKey: func(ev proto.KeyEvent) {
+			if peer, ok := a.activePeer(); ok {
+				_ = peer.SendJSON(proto.PacketKeyEvent, ev)
+			}
+		},
+		OnMediaKey: func(ev proto.MediaKeyEvent) {
+			if peer, ok := a.activePeer(); ok {
+				_ = peer.SendJSON(proto.PacketMediaKey, ev)
+			}
+		},
+	})
+	hook.SetSwitchDelayMs(sv.SwitchDelayMs)
+
+	tcpSrv.OnConnect = a.registerPeer
+	tcpSrv.OnDisconnect = a.handleDisconnect
+
+	a.mu.Lock()
+	a.svcCancel = cancel
+	a.tcpSrv = tcpSrv
+	a.mouseUDP = mouseUDP
+	a.hook = hook
+	a.clipMgr = clipMgr
+	a.running = true
+	a.statusText = fmt.Sprintf("MiniKVM 服务器正在运行 (%s)", a.lanIP)
+	a.mu.Unlock()
+
+	go mouseUDP.Run(ctx)
+	go func() {
+		if err := fileSrv.Serve(ctx); err != nil && ctx.Err() == nil {
+			a.addLog("文件通道错误: %v", err)
+		}
+	}()
+	go func() {
+		err := tcpSrv.Serve(ctx, func(peer *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
+			switch ptype {
+			case proto.PacketReturnEdge:
+				var ev proto.ReturnEdgeEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					a.mu.Lock()
+					var retEdge string
+					if a.activeClient != nil && a.activeClient.ID == peer.DeviceID && time.Since(a.lastFocusSwitch) > 200*time.Millisecond {
+						retEdge = a.activeClient.Edge
+					}
+					a.mu.Unlock()
+					if retEdge != "" {
+						a.switchToWindows(retEdge, ev.NormY)
+					}
+				}
+			case proto.PacketClipSync:
+				var ev proto.ClipSyncEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					clipMgr.ApplyRemote(ev)
+					tcpSrv.BroadcastJSON(ev.OriginDeviceID, proto.PacketClipSync, ev)
+				}
+			}
+		})
+		if err != nil && ctx.Err() == nil {
+			a.addLog("TCP 控制服务错误: %v", err)
+		}
+	}()
+	go clipMgr.Run(ctx)
+	go func() {
+		if err := hook.Run(ctx); err != nil && ctx.Err() == nil {
+			a.addLog("输入钩子停止: %v", err)
+		}
+	}()
+
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM 服务器 (%s) — 运行中", a.lanIP))
+	a.addLog("MiniKVM 服务器已启动 | 本机 IP: %s", a.lanIP)
+	return nil
+}
+
+func (a *miniKVMApp) registerPeer(peer *netchan.ControlPeer) {
+	a.mu.Lock()
+	for _, ep := range a.clients {
+		if ep.ID == peer.DeviceID {
+			ep.Host = peer.RemoteIP
+			ep.UDPPort = peer.UDPPort
+			ep.HTTPPort = peer.HTTPPort
+			a.saveStateLocked()
+			slot, edge := ep.Slot, ep.Edge
+			a.mu.Unlock()
+			a.addLog("客户端 %q (%s) 已连接 -> Slot %d (%s)", peer.DeviceID, peer.RemoteIP, slot, edge)
+			return
+		}
+	}
+
+	slot := 2
+	edge := "left"
+	usedSlot := map[int]bool{}
+	usedEdge := map[string]bool{}
+	for _, ep := range a.clients {
+		usedSlot[ep.Slot] = true
+		usedEdge[ep.Edge] = true
+	}
+	if usedSlot[2] {
+		slot = 3
+		for usedSlot[slot] {
+			slot++
+		}
+	}
+	if usedEdge["left"] {
+		if !usedEdge["right"] {
+			edge = "right"
+		} else {
+			edge = "none"
+		}
+	}
+
+	ep := &config.ClientEndpoint{
+		ID:       peer.DeviceID,
+		Name:     peer.DeviceID,
+		Slot:     slot,
+		Host:     peer.RemoteIP,
+		TCPPort:  a.cfg.Network.TCPPort,
+		UDPPort:  peer.UDPPort,
+		HTTPPort: peer.HTTPPort,
+		Edge:     edge,
+	}
+	a.clients = append(a.clients, ep)
+	a.saveStateLocked()
+	a.mu.Unlock()
+	a.addLog("新客户端 %q (%s) 已自动注册 -> Slot %d (%s)", ep.ID, ep.Host, ep.Slot, ep.Edge)
+}
+
+func (a *miniKVMApp) handleDisconnect(peer *netchan.ControlPeer) {
+	a.mu.Lock()
+	wasFocused := a.activeClient != nil && a.activeClient.ID == peer.DeviceID
+	a.mu.Unlock()
+	a.addLog("客户端 %q 已断开连接", peer.DeviceID)
+	if wasFocused {
+		a.switchToWindows("", 0.5)
+	}
+}
+
+func (a *miniKVMApp) handleSlot(slot int) {
+	if slot == 1 {
+		a.switchToWindows("", 0.5)
+		return
+	}
+	if ep, ok := a.clientBySlot(slot); ok {
+		a.switchToClient(ep, ep.Edge, 0.5, true)
+	}
+}
+
+func (a *miniKVMApp) clientBySlot(slot int) (*config.ClientEndpoint, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, ep := range a.clients {
+		if ep.Slot == slot {
+			return ep, true
+		}
+	}
+	return nil, false
+}
+
+func (a *miniKVMApp) clientByEdge(edge string) (*config.ClientEndpoint, bool) {
+	edge = strings.ToLower(edge)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, ep := range a.clients {
+		if strings.ToLower(ep.Edge) == edge {
+			return ep, true
+		}
+	}
+	return nil, false
+}
+
+func (a *miniKVMApp) activePeer() (*netchan.ControlPeer, bool) {
+	a.mu.Lock()
+	ep := a.activeClient
+	srv := a.tcpSrv
+	a.mu.Unlock()
+	if ep == nil || srv == nil {
+		return nil, false
+	}
+	return srv.Peer(ep.ID)
+}
+
+func (a *miniKVMApp) switchToWindows(returnFromEdge string, normY float64) {
+	a.mu.Lock()
+	prev := a.activeClient
+	a.activeClient = nil
+	a.lastFocusSwitch = time.Now()
+	mouseUDP := a.mouseUDP
+	hook := a.hook
+	srv := a.tcpSrv
+	a.mu.Unlock()
+
+	if mouseUDP != nil {
+		mouseUDP.SetTarget(nil)
+	}
+	if hook != nil {
+		if returnFromEdge == "left" || returnFromEdge == "right" {
+			hook.WarpToEdge(returnFromEdge, normY)
+		}
+		hook.SetRemoteActive(false)
+	}
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s) — 焦点: 本机", a.lanIP))
+
+	if prev != nil {
+		if srv != nil {
+			if peer, ok := srv.Peer(prev.ID); ok {
+				_ = peer.SendJSON(proto.PacketFocusSwitch, proto.FocusSwitchEvent{Active: false})
+			}
+		}
+		a.addLog("焦点切回本机 (来自 %s)", prev.Name)
+	}
+}
+
+func (a *miniKVMApp) switchToClient(ep *config.ClientEndpoint, masterEdge string, normY float64, viaHotkey bool) {
+	if ep == nil {
+		return
+	}
+	a.mu.Lock()
+	srv := a.tcpSrv
+	mouseUDP := a.mouseUDP
+	hook := a.hook
+	a.mu.Unlock()
+	if srv == nil || mouseUDP == nil || hook == nil {
+		return
+	}
+
+	peer, ok := srv.Peer(ep.ID)
+	if !ok {
+		a.addLog("无法切换：目标 %s 当前离线", ep.Name)
+		return
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", ep.Host, ep.UDPPort))
+	if err != nil {
+		return
+	}
+
+	a.mu.Lock()
+	prev := a.activeClient
+	a.activeClient = ep
+	a.lastFocusSwitch = time.Now()
+	a.mu.Unlock()
+
+	if prev != nil && prev.ID != ep.ID {
+		if oldPeer, ok := srv.Peer(prev.ID); ok {
+			_ = oldPeer.SendJSON(proto.PacketFocusSwitch, proto.FocusSwitchEvent{Active: false})
+		}
+	}
+
+	_ = peer.SendJSON(proto.PacketFocusSwitch, proto.FocusSwitchEvent{
+		Active:     true,
+		MasterEdge: masterEdge,
+		EntryNormY: normY,
+		ViaHotkey:  viaHotkey,
+	})
+	mouseUDP.SetTarget(udpAddr)
+	hook.SetRemoteActive(true)
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s) — 焦点: %s", a.lanIP, ep.Name))
+	a.addLog("焦点切换至 %s (%s, 边缘=%s)", ep.Name, ep.Host, masterEdge)
+}
+
+func (a *miniKVMApp) FocusDevice(deviceID string) {
+	if deviceID == "" || deviceID == "windows" {
+		a.switchToWindows("", 0.5)
+		return
+	}
+	a.mu.Lock()
+	var target *config.ClientEndpoint
+	for _, ep := range a.clients {
+		if ep.ID == deviceID {
+			target = ep
+			break
+		}
+	}
+	a.mu.Unlock()
+	if target != nil {
+		a.switchToClient(target, target.Edge, 0.5, true)
+	}
+}
+
+func (a *miniKVMApp) lockAllDevices(lockWindowsToo bool, reason string) {
+	a.mu.Lock()
+	if time.Since(a.lastLockAt) < 2*time.Second {
+		a.mu.Unlock()
+		return
+	}
+	a.lastLockAt = time.Now()
+	srv := a.tcpSrv
+	a.mu.Unlock()
+
+	a.switchToWindows("", 0.5)
+	if srv != nil {
+		srv.BroadcastJSON("", proto.PacketLockScreen, proto.LockScreenEvent{Reason: reason})
+		a.addLog("已向所有在线客户端广播同步锁屏")
+	}
+	if lockWindowsToo {
+		input.LockWorkStation()
+	}
+}
+
+func (a *miniKVMApp) LockAll() {
+	a.lockAllDevices(true, "ui_or_tray")
+}

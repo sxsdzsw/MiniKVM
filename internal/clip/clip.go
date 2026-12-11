@@ -10,6 +10,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	netchan "minikvm/internal/net"
@@ -70,11 +71,12 @@ func (g *Guard) ShouldPublishLocal(contentHash string) bool {
 	return true
 }
 
-// Manager coordinates clipboard polling, anti-loop suppression, gzip compression,
-// and lazy file download on paste.
+// Manager coordinates clipboard polling, sequence-based anti-loop suppression,
+// gzip compression, and lazy file download on paste.
 type Manager struct {
 	deviceID     string
-	maxInline    int
+	maxInline    atomic.Int64
+	enabled      atomic.Bool
 	pollInterval time.Duration
 	downloadDir  string
 	fileServer   *netchan.FileServer
@@ -82,6 +84,8 @@ type Manager struct {
 	publish      func(ev proto.ClipSyncEvent)
 
 	mu           sync.Mutex
+	lastSeq      int64
+	hasSeq       bool
 	pendingFiles []proto.FileMeta
 }
 
@@ -97,21 +101,43 @@ func NewManager(
 		maxInlineMB = 10
 	}
 	if pollIntervalMs <= 0 {
-		pollIntervalMs = 250
+		pollIntervalMs = 300
 	}
-	return &Manager{
+	m := &Manager{
 		deviceID:     deviceID,
-		maxInline:    maxInlineMB * 1024 * 1024,
 		pollInterval: time.Duration(pollIntervalMs) * time.Millisecond,
 		downloadDir:  downloadDir,
 		fileServer:   fileServer,
 		guard:        NewGuard(deviceID),
 		publish:      publish,
 	}
+	m.maxInline.Store(int64(maxInlineMB) * 1024 * 1024)
+	m.enabled.Store(true)
+	return m
 }
 
-// Run polls the native clipboard and emits compressed ClipSyncEvents or lazy file metadata.
+func (m *Manager) SetEnabled(v bool) {
+	m.enabled.Store(v)
+}
+
+func (m *Manager) SetMaxInlineMB(mb int) {
+	if mb <= 0 {
+		mb = 10
+	}
+	m.maxInline.Store(int64(mb) * 1024 * 1024)
+}
+
+// Run polls the native clipboard sequence number and only reads when changed.
 func (m *Manager) Run(ctx context.Context) {
+	// Capture initial clipboard sequence so startup doesn't broadcast stale clipboard content.
+	initSeq := ClipboardSeq()
+	if initSeq != 0 {
+		m.mu.Lock()
+		m.lastSeq = initSeq
+		m.hasSeq = true
+		m.mu.Unlock()
+	}
+
 	ticker := time.NewTicker(m.pollInterval)
 	defer ticker.Stop()
 
@@ -120,6 +146,22 @@ func (m *Manager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if !m.enabled.Load() {
+				continue
+			}
+			seq := ClipboardSeq()
+			if seq != 0 {
+				m.mu.Lock()
+				unchanged := m.hasSeq && seq == m.lastSeq
+				if !unchanged {
+					m.lastSeq = seq
+					m.hasSeq = true
+				}
+				m.mu.Unlock()
+				if unchanged {
+					continue
+				}
+			}
 			snap, ok := ReadLocalClipboard()
 			if !ok || snap.Hash == "" {
 				continue
@@ -150,7 +192,7 @@ func (m *Manager) handleLocalSnapshot(snap Snapshot) {
 		}
 		ev.Files = metas
 	case proto.ClipKindText, proto.ClipKindImage:
-		if len(snap.Data) == 0 || len(snap.Data) > m.maxInline {
+		if len(snap.Data) == 0 || int64(len(snap.Data)) > m.maxInline.Load() {
 			return
 		}
 		comp, err := Compress(snap.Data)
@@ -169,9 +211,9 @@ func (m *Manager) handleLocalSnapshot(snap Snapshot) {
 }
 
 // ApplyRemote applies an incoming ClipSyncEvent from a peer.
-// For files, it stores only the metadata (Lazy Transfer) until PullPendingFiles is triggered.
+// Records the new native clipboard sequence number immediately to guarantee zero echo-back.
 func (m *Manager) ApplyRemote(ev proto.ClipSyncEvent) {
-	if m.guard.ShouldIgnoreRemote(ev) {
+	if !m.enabled.Load() || m.guard.ShouldIgnoreRemote(ev) {
 		return
 	}
 
@@ -194,6 +236,13 @@ func (m *Manager) ApplyRemote(ev proto.ClipSyncEvent) {
 		m.guard.MarkRemoteApplied(ev.ContentHash)
 		if err := WriteLocalClipboard(ev.Kind, data, nil); err != nil {
 			log.Printf("[clip] write local clipboard failed: %v", err)
+			return
+		}
+		if seq := ClipboardSeq(); seq != 0 {
+			m.mu.Lock()
+			m.lastSeq = seq
+			m.hasSeq = true
+			m.mu.Unlock()
 		}
 	}
 }
@@ -223,6 +272,12 @@ func (m *Manager) PullPendingFiles(ctx context.Context) ([]string, error) {
 	m.guard.MarkRemoteApplied(hash)
 	if err := WriteLocalClipboard(proto.ClipKindFiles, nil, paths); err != nil {
 		return paths, err
+	}
+	if seq := ClipboardSeq(); seq != 0 {
+		m.mu.Lock()
+		m.lastSeq = seq
+		m.hasSeq = true
+		m.mu.Unlock()
 	}
 	return paths, nil
 }
