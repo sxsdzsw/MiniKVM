@@ -17,14 +17,15 @@ import (
 	"minikvm/internal/input"
 	netchan "minikvm/internal/net"
 	"minikvm/internal/proto"
+	"minikvm/internal/tray"
 )
 
 type masterState struct {
-	cfg        *config.Config
-	tcpSrv     *netchan.ControlServer
-	mouseUDP   *netchan.MouseCoalescer
-	hook       *input.MasterHook
-	clipMgr    *clip.Manager
+	cfg      *config.Config
+	tcpSrv   *netchan.ControlServer
+	mouseUDP *netchan.MouseCoalescer
+	hook     *input.MasterHook
+	clipMgr  *clip.Manager
 
 	mu           sync.Mutex
 	activeClient *config.ClientEndpoint // nil means focus is on local Windows Master
@@ -38,6 +39,7 @@ func (s *masterState) switchToWindows() {
 
 	s.mouseUDP.SetTarget(nil)
 	s.hook.SetRemoteActive(false)
+	tray.SetStatus("MK", "MiniKVM Master — Focus: Windows")
 
 	if prev != nil {
 		if peer, ok := s.tcpSrv.Peer(prev.ID); ok {
@@ -75,6 +77,7 @@ func (s *masterState) switchToClient(ep *config.ClientEndpoint, edge string) {
 
 	s.mouseUDP.SetTarget(udpAddr)
 	s.hook.SetRemoteActive(true)
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM Master — Focus: %s", ep.Name))
 
 	if peer, ok := s.tcpSrv.Peer(ep.ID); ok {
 		_ = peer.SendJSON(proto.PacketFocusSwitch, proto.FocusSwitchEvent{Active: true, Edge: edge})
@@ -94,6 +97,7 @@ func (s *masterState) activePeer() (*netchan.ControlPeer, bool) {
 
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "path to MiniKVM config.yaml")
+	headless := flag.Bool("headless", false, "run without system tray icon")
 	flag.Parse()
 
 	cfg, err := config.Load(*cfgPath)
@@ -138,19 +142,28 @@ func main() {
 		},
 	)
 
+	handleSlot := func(slot int) {
+		if slot == 1 {
+			state.switchToWindows()
+			return
+		}
+		if ep, ok := cfg.ClientBySlot(slot); ok {
+			state.switchToClient(ep, "hotkey")
+		}
+	}
+
 	state.hook = input.NewMasterHook(cfg.Keyboard.CtrlAsCmd, input.MasterCallbacks{
-		OnEscapeSlot: func(slot int) {
-			if slot == 1 {
-				state.switchToWindows()
-				return
-			}
-			if ep, ok := cfg.ClientBySlot(slot); ok {
-				state.switchToClient(ep, "hotkey")
-			}
-		},
+		OnEscapeSlot: handleSlot,
 		OnEdgeHit: func(edge string) {
 			if ep, ok := cfg.ClientByEdge(edge); ok {
 				state.switchToClient(ep, edge)
+			}
+		},
+		OnLocalPaste: func() {
+			if paths, err := state.clipMgr.PullPendingFiles(ctx); err != nil {
+				log.Printf("[master] lazy file pull failed: %v", err)
+			} else if len(paths) > 0 {
+				log.Printf("[master] pulled %d lazy file(s) for local paste", len(paths))
 			}
 		},
 		OnMouseMove: func(dx, dy int32) {
@@ -192,7 +205,6 @@ func main() {
 				var ev proto.ClipSyncEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
 					state.clipMgr.ApplyRemote(ev)
-					// Relay to other connected Mac clients
 					tcpSrv.BroadcastJSON(ev.OriginDeviceID, proto.PacketClipSync, ev)
 				}
 			}
@@ -203,6 +215,15 @@ func main() {
 	}()
 	if cfg.Clipboard.Enabled {
 		go state.clipMgr.Run(ctx)
+	}
+	if !*headless {
+		go tray.Run(ctx, tray.Options{
+			Title:        "MK",
+			Tooltip:      "MiniKVM Master — Focus: Windows",
+			ShowSlots:    true,
+			OnSwitchSlot: handleSlot,
+			OnQuit:       stop,
+		})
 	}
 
 	log.Printf("[master] MiniKVM Master started (escape hatch: Ctrl+Alt+Shift+1/2/3)")

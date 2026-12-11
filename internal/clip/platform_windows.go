@@ -13,28 +13,41 @@ import (
 )
 
 var (
-	user32Clip          = syscall.NewLazyDLL("user32.dll")
-	kernel32Clip        = syscall.NewLazyDLL("kernel32.dll")
-	shell32Clip         = syscall.NewLazyDLL("shell32.dll")
-	procOpenClipboard   = user32Clip.NewProc("OpenClipboard")
-	procCloseClipboard  = user32Clip.NewProc("CloseClipboard")
-	procEmptyClipboard  = user32Clip.NewProc("EmptyClipboard")
-	procGetClipData     = user32Clip.NewProc("GetClipboardData")
-	procSetClipData     = user32Clip.NewProc("SetClipboardData")
-	procIsFormatAvail   = user32Clip.NewProc("IsClipboardFormatAvailable")
-	procGlobalAlloc     = kernel32Clip.NewProc("GlobalAlloc")
-	procGlobalLock      = kernel32Clip.NewProc("GlobalLock")
-	procGlobalUnlock    = kernel32Clip.NewProc("GlobalUnlock")
-	procDragQueryFileW  = shell32Clip.NewProc("DragQueryFileW")
+	user32Clip               = syscall.NewLazyDLL("user32.dll")
+	kernel32Clip             = syscall.NewLazyDLL("kernel32.dll")
+	shell32Clip              = syscall.NewLazyDLL("shell32.dll")
+	procOpenClipboard        = user32Clip.NewProc("OpenClipboard")
+	procCloseClipboard       = user32Clip.NewProc("CloseClipboard")
+	procEmptyClipboard       = user32Clip.NewProc("EmptyClipboard")
+	procGetClipData          = user32Clip.NewProc("GetClipboardData")
+	procSetClipData          = user32Clip.NewProc("SetClipboardData")
+	procIsFormatAvail        = user32Clip.NewProc("IsClipboardFormatAvailable")
+	procRegisterClipFormatW  = user32Clip.NewProc("RegisterClipboardFormatW")
+	procGlobalAlloc          = kernel32Clip.NewProc("GlobalAlloc")
+	procGlobalLock           = kernel32Clip.NewProc("GlobalLock")
+	procGlobalUnlock         = kernel32Clip.NewProc("GlobalUnlock")
+	procGlobalSize           = kernel32Clip.NewProc("GlobalSize")
+	procDragQueryFileW       = shell32Clip.NewProc("DragQueryFileW")
 )
 
 const (
+	cfDIB         = 8
 	cfUnicodeText = 13
 	cfHDrop       = 15
 	gmemMoveable  = 0x0002
 )
 
-// ReadLocalClipboard reads CF_HDROP (files) or CF_UNICODETEXT from the Windows clipboard.
+var pngFormatID uintptr
+
+func getPNGFormat() uintptr {
+	if pngFormatID == 0 {
+		name, _ := syscall.UTF16PtrFromString("PNG")
+		pngFormatID, _, _ = procRegisterClipFormatW.Call(uintptr(unsafe.Pointer(name)))
+	}
+	return pngFormatID
+}
+
+// ReadLocalClipboard reads CF_HDROP (files), PNG/CF_DIB (image), or CF_UNICODETEXT on Windows.
 func ReadLocalClipboard() (Snapshot, bool) {
 	r, _, _ := procOpenClipboard.Call(0)
 	if r == 0 {
@@ -42,7 +55,7 @@ func ReadLocalClipboard() (Snapshot, bool) {
 	}
 	defer procCloseClipboard.Call()
 
-	// 1. Prefer CF_HDROP (copied files -> lazy transfer metadata).
+	// 1. Files (CF_HDROP) -> lazy transfer metadata.
 	if avail, _, _ := procIsFormatAvail.Call(cfHDrop); avail != 0 {
 		hDrop, _, _ := procGetClipData.Call(cfHDrop)
 		if hDrop != 0 {
@@ -67,7 +80,33 @@ func ReadLocalClipboard() (Snapshot, bool) {
 		}
 	}
 
-	// 2. Plain UTF-16 text.
+	// 2. Native PNG format (if available).
+	if pngFmt := getPNGFormat(); pngFmt != 0 {
+		if avail, _, _ := procIsFormatAvail.Call(pngFmt); avail != 0 {
+			if raw, ok := readGlobalBytes(pngFmt); ok && len(raw) > 0 {
+				return Snapshot{
+					Kind: proto.ClipKindImage,
+					Data: raw,
+					Hash: HashBytes(raw),
+				}, true
+			}
+		}
+	}
+
+	// 3. Standard Windows CF_DIB bitmap -> convert to PNG.
+	if avail, _, _ := procIsFormatAvail.Call(cfDIB); avail != 0 {
+		if dib, ok := readGlobalBytes(cfDIB); ok && len(dib) >= 40 {
+			if pngBytes, err := DIBToPNG(dib); err == nil && len(pngBytes) > 0 {
+				return Snapshot{
+					Kind: proto.ClipKindImage,
+					Data: pngBytes,
+					Hash: HashBytes(pngBytes),
+				}, true
+			}
+		}
+	}
+
+	// 4. Plain UTF-16 text.
 	if avail, _, _ := procIsFormatAvail.Call(cfUnicodeText); avail != 0 {
 		hMem, _, _ := procGetClipData.Call(cfUnicodeText)
 		if hMem != 0 {
@@ -88,11 +127,8 @@ func ReadLocalClipboard() (Snapshot, bool) {
 	return Snapshot{}, false
 }
 
-// WriteLocalClipboard writes text to the Windows clipboard (image/file drop stubs ready for Phase 2 extension).
-func WriteLocalClipboard(kind proto.ClipKind, data []byte, _ []string) error {
-	if kind != proto.ClipKindText {
-		return nil
-	}
+// WriteLocalClipboard writes text, PNG+CF_DIB image, or CF_HDROP files to the Windows clipboard.
+func WriteLocalClipboard(kind proto.ClipKind, data []byte, files []string) error {
 	r, _, _ := procOpenClipboard.Call(0)
 	if r == 0 {
 		return errors.New("OpenClipboard failed")
@@ -101,11 +137,72 @@ func WriteLocalClipboard(kind proto.ClipKind, data []byte, _ []string) error {
 
 	procEmptyClipboard.Call()
 
-	encoded := utf16.Encode([]rune(string(data)))
-	encoded = append(encoded, 0)
-	size := uintptr(len(encoded) * 2)
+	switch kind {
+	case proto.ClipKindText:
+		encoded := utf16.Encode([]rune(string(data)))
+		encoded = append(encoded, 0)
+		raw := unsafe.Slice((*byte)(unsafe.Pointer(&encoded[0])), len(encoded)*2)
+		return setGlobalBytes(cfUnicodeText, raw)
 
-	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, size)
+	case proto.ClipKindImage:
+		// Write both PNG and CF_DIB for maximum compatibility across Windows apps.
+		if pngFmt := getPNGFormat(); pngFmt != 0 {
+			_ = setGlobalBytes(pngFmt, data)
+		}
+		dib, err := PNGToDIB(data)
+		if err != nil {
+			return err
+		}
+		return setGlobalBytes(cfDIB, dib)
+
+	case proto.ClipKindFiles:
+		if len(files) == 0 {
+			return nil
+		}
+		// DROPFILES header (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1
+		var u16 []uint16
+		for _, f := range files {
+			u16 = append(u16, utf16.Encode([]rune(f))...)
+			u16 = append(u16, 0)
+		}
+		u16 = append(u16, 0) // double-null terminator
+
+		buf := make([]byte, 20+len(u16)*2)
+		buf[0] = 20 // pFiles offset (little-endian uint32 = 20)
+		buf[16] = 1 // fWide = TRUE
+		dst := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[20])), len(u16))
+		copy(dst, u16)
+		return setGlobalBytes(cfHDrop, buf)
+	}
+	return nil
+}
+
+func readGlobalBytes(format uintptr) ([]byte, bool) {
+	hMem, _, _ := procGetClipData.Call(format)
+	if hMem == 0 {
+		return nil, false
+	}
+	size, _, _ := procGlobalSize.Call(hMem)
+	if size == 0 {
+		return nil, false
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return nil, false
+	}
+	defer procGlobalUnlock.Call(hMem)
+
+	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(size))
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out, true
+}
+
+func setGlobalBytes(format uintptr, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, uintptr(len(data)))
 	if hMem == 0 {
 		return errors.New("GlobalAlloc failed")
 	}
@@ -113,11 +210,11 @@ func WriteLocalClipboard(kind proto.ClipKind, data []byte, _ []string) error {
 	if ptr == 0 {
 		return errors.New("GlobalLock failed")
 	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(encoded))
-	copy(dst, encoded)
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(data))
+	copy(dst, data)
 	procGlobalUnlock.Call(hMem)
 
-	if setRet, _, _ := procSetClipData.Call(cfUnicodeText, hMem); setRet == 0 {
+	if setRet, _, _ := procSetClipData.Call(format, hMem); setRet == 0 {
 		return errors.New("SetClipboardData failed")
 	}
 	return nil

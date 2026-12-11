@@ -84,6 +84,7 @@ type msg struct {
 type MasterCallbacks struct {
 	OnEscapeSlot  func(slot int) // 1=Windows, 2=Mac1, 3=Mac2
 	OnEdgeHit     func(edge string)
+	OnLocalPaste  func() // Triggered on local Ctrl+V to pull pending lazy files
 	OnMouseMove   func(dx, dy int32)
 	OnMouseButton func(ev proto.MouseButtonEvent)
 	OnMouseWheel  func(ev proto.MouseWheelEvent)
@@ -223,8 +224,11 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return 1
 	}
 
-	// When focus is on Windows Master, pass through normally.
+	// When focus is on Windows Master, pass through normally (trigger lazy file pull on Ctrl+V).
 	if !h.remoteActive.Load() {
+		if down && info.VkCode == VKV && mods.Ctrl && h.cb.OnLocalPaste != nil {
+			go h.cb.OnLocalPaste()
+		}
 		ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 		return ret
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"minikvm/internal/clip"
@@ -14,11 +15,18 @@ import (
 	"minikvm/internal/input"
 	netchan "minikvm/internal/net"
 	"minikvm/internal/proto"
+	"minikvm/internal/tray"
 )
+
+func init() {
+	// macOS AppKit (NSStatusBar) must run on the initial OS main thread.
+	runtime.LockOSThread()
+}
 
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "path to MiniKVM config.yaml")
 	publicIP := flag.String("advertise-ip", "", "LAN IP advertised in lazy file download URLs (optional)")
+	headless := flag.Bool("headless", false, "run without macOS menu bar icon")
 	flag.Parse()
 
 	cfg, err := config.Load(*cfgPath)
@@ -90,46 +98,65 @@ func main() {
 
 	// Channel 2: TCP_NODELAY control & keyboard/clipboard channel.
 	log.Printf("[client] MiniKVM Client %q connecting to master %s ...", cfg.Device.ID, masterTCP)
-	tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
-		switch ptype {
-		case proto.PacketMouseButton:
-			var ev proto.MouseButtonEvent
-			if err := json.Unmarshal(payload, &ev); err == nil {
-				injector.MouseButton(ev)
-			}
-		case proto.PacketMouseWheel:
-			var ev proto.MouseWheelEvent
-			if err := json.Unmarshal(payload, &ev); err == nil {
-				injector.MouseWheel(ev)
-			}
-		case proto.PacketKeyEvent:
-			var ev proto.KeyEvent
-			if err := json.Unmarshal(payload, &ev); err == nil {
-				// Lazy file transfer: when Cmd+V is pressed, pull pending files before injecting paste.
-				if ev.Down && ev.MacKeyCode == input.MacKeyV && (ev.Modifiers&proto.ModCommand) != 0 {
-					if paths, err := clipMgr.PullPendingFiles(ctx); err != nil {
-						log.Printf("[client] lazy file pull failed: %v", err)
-					} else if len(paths) > 0 {
-						log.Printf("[client] pulled %d lazy file(s) for paste", len(paths))
+	runTCP := func() {
+		tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
+			switch ptype {
+			case proto.PacketMouseButton:
+				var ev proto.MouseButtonEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					injector.MouseButton(ev)
+				}
+			case proto.PacketMouseWheel:
+				var ev proto.MouseWheelEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					injector.MouseWheel(ev)
+				}
+			case proto.PacketKeyEvent:
+				var ev proto.KeyEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					// Lazy file transfer: when Cmd+V is pressed, pull pending files before injecting paste.
+					if ev.Down && ev.MacKeyCode == input.MacKeyV && (ev.Modifiers&proto.ModCommand) != 0 {
+						if paths, err := clipMgr.PullPendingFiles(ctx); err != nil {
+							log.Printf("[client] lazy file pull failed: %v", err)
+						} else if len(paths) > 0 {
+							log.Printf("[client] pulled %d lazy file(s) for paste", len(paths))
+						}
+					}
+					injector.KeyEvent(ev)
+				}
+			case proto.PacketMediaKey:
+				var ev proto.MediaKeyEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					injector.MediaKey(ev)
+				}
+			case proto.PacketFocusSwitch:
+				var ev proto.FocusSwitchEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					log.Printf("[client] focus active=%v edge=%q", ev.Active, ev.Edge)
+					if ev.Active {
+						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s) — Active", cfg.Device.ID))
+					} else {
+						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s) — Standby", cfg.Device.ID))
 					}
 				}
-				injector.KeyEvent(ev)
+			case proto.PacketClipSync:
+				var ev proto.ClipSyncEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					clipMgr.ApplyRemote(ev)
+				}
 			}
-		case proto.PacketMediaKey:
-			var ev proto.MediaKeyEvent
-			if err := json.Unmarshal(payload, &ev); err == nil {
-				injector.MediaKey(ev)
-			}
-		case proto.PacketFocusSwitch:
-			var ev proto.FocusSwitchEvent
-			if err := json.Unmarshal(payload, &ev); err == nil {
-				log.Printf("[client] focus active=%v edge=%q", ev.Active, ev.Edge)
-			}
-		case proto.PacketClipSync:
-			var ev proto.ClipSyncEvent
-			if err := json.Unmarshal(payload, &ev); err == nil {
-				clipMgr.ApplyRemote(ev)
-			}
-		}
+		})
+	}
+
+	if *headless {
+		runTCP()
+		return
+	}
+
+	go runTCP()
+	tray.Run(ctx, tray.Options{
+		Title:   "MK",
+		Tooltip: fmt.Sprintf("MiniKVM (%s) — Standby", cfg.Device.ID),
+		OnQuit:  stop,
 	})
 }

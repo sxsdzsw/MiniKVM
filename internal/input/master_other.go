@@ -13,6 +13,7 @@ import (
 type MasterCallbacks struct {
 	OnEscapeSlot  func(slot int)
 	OnEdgeHit     func(edge string)
+	OnLocalPaste  func()
 	OnMouseMove   func(dx, dy int32)
 	OnMouseButton func(ev proto.MouseButtonEvent)
 	OnMouseWheel  func(ev proto.MouseWheelEvent)

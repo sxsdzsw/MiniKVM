@@ -26,6 +26,34 @@ char* mk_pb_read_files(void) {
     }
 }
 
+void* mk_pb_read_image_png(int *outLen) {
+    @autoreleasepool {
+        *outLen = 0;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+        if (pngData == nil) {
+            NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiffData != nil) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                if (rep != nil) {
+                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
+            }
+        }
+        if (pngData == nil || [pngData length] == 0) {
+            return NULL;
+        }
+        NSUInteger len = [pngData length];
+        void *buf = malloc(len);
+        if (buf == NULL) {
+            return NULL;
+        }
+        memcpy(buf, [pngData bytes], len);
+        *outLen = (int)len;
+        return buf;
+    }
+}
+
 char* mk_pb_read_text(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -47,6 +75,16 @@ void mk_pb_write_text(const char* text) {
         if (str != nil) {
             [pb setString:str forType:NSPasteboardTypeString];
         }
+    }
+}
+
+void mk_pb_write_image_png(const void* data, int length) {
+    @autoreleasepool {
+        if (data == NULL || length <= 0) return;
+        NSData *nsData = [NSData dataWithBytes:data length:(NSUInteger)length];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setData:nsData forType:NSPasteboardTypePNG];
     }
 }
 
