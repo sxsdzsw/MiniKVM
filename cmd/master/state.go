@@ -34,12 +34,13 @@ type masterState struct {
 	hook     *input.MasterHook
 	clipMgr  *clip.Manager
 
-	mu           sync.Mutex
-	clients      []*config.ClientEndpoint
-	activeClient *config.ClientEndpoint
-	settings     webui.SettingsView
-	logs         []string
-	lastLockAt   time.Time
+	mu              sync.Mutex
+	clients         []*config.ClientEndpoint
+	activeClient    *config.ClientEndpoint
+	lastFocusSwitch time.Time
+	settings        webui.SettingsView
+	logs            []string
+	lastLockAt      time.Time
 }
 
 func (s *masterState) addLog(format string, args ...any) {
@@ -178,13 +179,15 @@ func (s *masterState) switchToWindows(returnFromEdge string, normY float64) {
 	s.mu.Lock()
 	prev := s.activeClient
 	s.activeClient = nil
+	s.lastFocusSwitch = time.Now()
 	s.mu.Unlock()
 
 	s.mouseUDP.SetTarget(nil)
-	s.hook.SetRemoteActive(false)
+	// Warp Windows cursor to the entry edge BEFORE releasing remoteActive so it never flashes at screen center.
 	if returnFromEdge == "left" || returnFromEdge == "right" {
 		s.hook.WarpToEdge(returnFromEdge, normY)
 	}
+	s.hook.SetRemoteActive(false)
 	tray.SetStatus("MK", fmt.Sprintf("MiniKVM Master (%s) — Focus: Windows", s.lanIP))
 
 	if prev != nil {
@@ -214,6 +217,7 @@ func (s *masterState) switchToClient(ep *config.ClientEndpoint, masterEdge strin
 	s.mu.Lock()
 	prev := s.activeClient
 	s.activeClient = ep
+	s.lastFocusSwitch = time.Now()
 	s.mu.Unlock()
 
 	if prev != nil && prev.ID != ep.ID {
@@ -371,4 +375,10 @@ func (s *masterState) FocusDevice(deviceID string) {
 
 func (s *masterState) LockAll() {
 	s.lockAllDevices(true, "webui_or_tray")
+}
+
+func (s *masterState) ClearLogs() {
+	s.mu.Lock()
+	s.logs = nil
+	s.mu.Unlock()
 }

@@ -115,6 +115,7 @@ type MasterHook struct {
 	mods          WinModState
 	anchorX       int32
 	anchorY       int32
+	anchorSettled bool
 	vLeft         int32
 	vTop          int32
 	vRight        int32
@@ -201,17 +202,18 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		h.refreshScreenMetrics()
 		h.mu.Lock()
 		ax, ay := h.anchorX, h.anchorY
+		h.anchorSettled = false
 		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
 		procSetCursorPos.Call(uintptr(ax), uintptr(ay))
 		h.remoteActive.Store(true)
 	} else {
-		h.remoteActive.Store(false)
 		h.mu.Lock()
 		h.cancelEdgeTimerLocked()
-		h.hasLastX = false
+		h.anchorSettled = false
 		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 		h.mu.Unlock()
+		h.remoteActive.Store(false)
 	}
 }
 
@@ -366,9 +368,25 @@ func mouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	switch wParam {
 	case wmMouseMove:
 		h.mu.Lock()
-		dx := info.Pt.X - h.anchorX
-		dy := info.Pt.Y - h.anchorY
+		ax, ay := h.anchorX, h.anchorY
+		dx := info.Pt.X - ax
+		dy := info.Pt.Y - ay
+		settled := h.anchorSettled
+		if !settled {
+			// Ignore stale pre-warp WM_MOUSEMOVE events queued near screen edge before SetCursorPos settles.
+			if dx > 180 || dx < -180 || dy > 180 || dy < -180 {
+				h.mu.Unlock()
+				procSetCursorPos.Call(uintptr(ax), uintptr(ay))
+				return 1
+			}
+			h.anchorSettled = true
+		}
 		h.mu.Unlock()
+		// Drop physically impossible single-tick warp spikes.
+		if dx > 350 || dx < -350 || dy > 350 || dy < -350 {
+			procSetCursorPos.Call(uintptr(ax), uintptr(ay))
+			return 1
+		}
 		if dx != 0 || dy != 0 {
 			if h.cb.OnMouseMove != nil {
 				h.cb.OnMouseMove(dx, dy)
@@ -446,9 +464,9 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 	// Trigger if pushing past the screen edge (unclamped x < vLeft or x > vRight)
 	// OR touching the edge while moving outward/holding.
 	var side string
-	if x < h.vLeft || (x <= h.vLeft+1 && dx <= 0) {
+	if x < h.vLeft || (x <= h.vLeft+2 && dx <= 0) {
 		side = "left"
-	} else if x > h.vRight || (x >= h.vRight-1 && dx >= 0) {
+	} else if x > h.vRight || (x >= h.vRight-2 && dx >= 0) {
 		side = "right"
 	}
 

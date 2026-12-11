@@ -15,6 +15,7 @@ import (
 
 	"minikvm/internal/clip"
 	"minikvm/internal/config"
+	"minikvm/internal/desktop"
 	"minikvm/internal/input"
 	netchan "minikvm/internal/net"
 	"minikvm/internal/proto"
@@ -210,17 +211,25 @@ func main() {
 	if cfg.Clipboard.Enabled {
 		go state.clipMgr.Run(ctx)
 	}
+	openDesktopUI := func() {
+		desktop.OpenAppWindow(fmt.Sprintf("http://%s/", uiAddr))
+	}
 	if !*headless {
 		go tray.Run(ctx, tray.Options{
 			Title:         "MK",
-			Tooltip:       fmt.Sprintf("MiniKVM Master (%s) — 控制台: http://%s/", lanIP, uiAddr),
+			Tooltip:       fmt.Sprintf("MiniKVM Master (%s) — 双击打开主界面", lanIP),
 			ShowSlots:     true,
+			OnOpenUI:      openDesktopUI,
 			OnSwitchSlot:  handleSlot,
 			OnSwapEdges:   state.SwapEdges,
 			OnLockAll:     state.LockAll,
 			OnSessionLock: func() { state.lockAllDevices(false, "windows_session_lock") },
 			OnQuit:        stop,
 		})
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			openDesktopUI()
+		}()
 	}
 
 	fmt.Println("=======================================================")

@@ -292,7 +292,7 @@ func showContextMenu(hwnd uintptr) {
 	winTrayMu.Unlock()
 
 	if opts.OnOpenUI != nil {
-		appendMenuItem(menu, cmdOpenUI, "Open Web Console (布局与设置)")
+		appendMenuItem(menu, cmdOpenUI, "打开 MiniKVM 主界面")
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	}
 	if opts.ShowSlots {
