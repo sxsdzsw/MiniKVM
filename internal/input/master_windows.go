@@ -17,16 +17,29 @@ import (
 
 var (
 	user32                        = syscall.NewLazyDLL("user32.dll")
+	kernel32Hook                  = syscall.NewLazyDLL("kernel32.dll")
 	procSetWindowsHookExW         = user32.NewProc("SetWindowsHookExW")
 	procUnhookWindowsHookEx       = user32.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx            = user32.NewProc("CallNextHookEx")
 	procGetMessageW               = user32.NewProc("GetMessageW")
+	procTranslateMessageHook      = user32.NewProc("TranslateMessage")
+	procDispatchMessageWHook      = user32.NewProc("DispatchMessageW")
 	procPostQuitMessage           = user32.NewProc("PostQuitMessage")
 	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
 	procSetCursorPos              = user32.NewProc("SetCursorPos")
+	procSetCursor                 = user32.NewProc("SetCursor")
 	procLockWorkStation           = user32.NewProc("LockWorkStation")
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware        = user32.NewProc("SetProcessDPIAware")
+	procRegisterClassExWHook      = user32.NewProc("RegisterClassExW")
+	procCreateWindowExWHook       = user32.NewProc("CreateWindowExW")
+	procDestroyWindowHook         = user32.NewProc("DestroyWindow")
+	procDefWindowProcWHook        = user32.NewProc("DefWindowProcW")
+	procShowWindowHook            = user32.NewProc("ShowWindow")
+	procSetWindowPosHook          = user32.NewProc("SetWindowPos")
+	procSetLayeredWinAttr         = user32.NewProc("SetLayeredWindowAttributes")
+	procPostMessageWHook          = user32.NewProc("PostMessageW")
+	procGetModuleHandleWHook      = kernel32Hook.NewProc("GetModuleHandleW")
 )
 
 const (
@@ -57,8 +70,24 @@ const (
 
 	vkSleep uint32 = 0x5F
 
-	// Ignore top/bottom 24px corners so clicking Close (X) or Start menu won't trigger edge switch.
-	cornerDeadZonePx = 24
+	// Ignore only extreme 6px top/bottom corner pixels so bottom-area crossing never gets stuck.
+	cornerDeadZonePx = 6
+
+	wmSetCursor     = 0x0020
+	wmAppHideCursor = 0x8000 + 10
+	wmAppShowCursor = 0x8000 + 11
+	wmAppQuitLoop   = 0x8000 + 12
+	wsPopup         = 0x80000000
+	wsExTopMost     = 0x00000008
+	wsExToolWindow  = 0x00000080
+	wsExLayered     = 0x00080000
+	wsExNoActivate  = 0x08000000
+	lwaAlpha        = 0x00000002
+	swHideWin       = 0
+	swShowNA        = 8
+	swpNoActivate   = 0x0010
+	swpShowWindow   = 0x0040
+	hwndTopMost     = ^uintptr(0)
 )
 
 type point struct {
@@ -113,6 +142,7 @@ type MasterHook struct {
 
 	mu            sync.Mutex
 	mods          WinModState
+	coverHwnd     uintptr
 	anchorX       int32
 	anchorY       int32
 	anchorSettled bool
@@ -184,9 +214,10 @@ func (h *MasterHook) refreshScreenMetrics() {
 	h.vRight = int32(vLeft) + int32(vWidth) - 1
 	h.vBottom = int32(vTop) + int32(vHeight) - 1
 	h.vHeight = int32(vHeight)
-	// Park the inactive Windows cursor at the very bottom-right pixel so the arrow hangs off-screen (invisible).
-	h.anchorX = h.vRight
-	h.anchorY = h.vBottom
+	// Keep anchor at screen center so WH_MOUSE_LL never clamps deltas in any direction;
+	// the invisible cover window at (anchorX, anchorY) hides the cursor while remoteActive is true.
+	h.anchorX = int32(vLeft) + int32(vWidth)/2
+	h.anchorY = int32(vTop) + int32(vHeight)/2
 	h.mu.Unlock()
 }
 
@@ -203,17 +234,25 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		h.refreshScreenMetrics()
 		h.mu.Lock()
 		ax, ay := h.anchorX, h.anchorY
+		hwnd := h.coverHwnd
 		h.anchorSettled = false
 		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
+		if hwnd != 0 {
+			procPostMessageWHook.Call(hwnd, wmAppHideCursor, uintptr(ax), uintptr(ay))
+		}
 		procSetCursorPos.Call(uintptr(ax), uintptr(ay))
 		h.remoteActive.Store(true)
 	} else {
 		h.mu.Lock()
+		hwnd := h.coverHwnd
 		h.cancelEdgeTimerLocked()
 		h.anchorSettled = false
 		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 		h.mu.Unlock()
+		if hwnd != 0 {
+			procPostMessageWHook.Call(hwnd, wmAppShowCursor, 0, 0)
+		}
 		h.remoteActive.Store(false)
 	}
 }
@@ -235,6 +274,12 @@ func (h *MasterHook) WarpToEdge(edge string, normY float64) {
 		x = h.vRight - 40
 	}
 	y := h.vTop + int32(normY*float64(h.vHeight-1))
+	if y < h.vTop+12 {
+		y = h.vTop + 12
+	}
+	if y > h.vBottom-12 {
+		y = h.vBottom - 12
+	}
 	h.lastX = x
 	h.hasLastX = true
 	h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
@@ -254,6 +299,19 @@ func (h *MasterHook) Run(ctx context.Context) error {
 	activeMasterHook = h
 	defer func() { activeMasterHook = nil }()
 
+	coverHwnd := createCoverWindow()
+	h.mu.Lock()
+	h.coverHwnd = coverHwnd
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.coverHwnd = 0
+		h.mu.Unlock()
+		if coverHwnd != 0 {
+			procDestroyWindowHook.Call(coverHwnd)
+		}
+	}()
+
 	kbProc := syscall.NewCallback(keyboardHookProc)
 	msProc := syscall.NewCallback(mouseHookProc)
 
@@ -271,7 +329,11 @@ func (h *MasterHook) Run(ctx context.Context) error {
 
 	go func() {
 		<-ctx.Done()
-		procPostQuitMessage.Call(0)
+		if coverHwnd != 0 {
+			procPostMessageWHook.Call(coverHwnd, wmAppQuitLoop, 0, 0)
+		} else {
+			procPostQuitMessage.Call(0)
+		}
 	}()
 
 	var m msg
@@ -280,9 +342,96 @@ func (h *MasterHook) Run(ctx context.Context) error {
 		if int32(ret) <= 0 {
 			break
 		}
+		procTranslateMessageHook.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageWHook.Call(uintptr(unsafe.Pointer(&m)))
 	}
 	h.SetRemoteActive(false)
 	return nil
+}
+
+type coverWndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+var (
+	coverClassOnce sync.Once
+	coverWndProcCB uintptr
+)
+
+func coverWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmSetCursor:
+		// Hide Windows cursor cleanly while anchored at screen center.
+		procSetCursor.Call(0)
+		return 1
+	case wmAppHideCursor:
+		ax := int32(wParam)
+		ay := int32(lParam)
+		procSetWindowPosHook.Call(
+			hwnd,
+			hwndTopMost,
+			uintptr(ax-50),
+			uintptr(ay-50),
+			100,
+			100,
+			swpNoActivate|swpShowWindow,
+		)
+		procShowWindowHook.Call(hwnd, swShowNA)
+		procSetCursorPos.Call(uintptr(ax), uintptr(ay))
+		return 0
+	case wmAppShowCursor:
+		procShowWindowHook.Call(hwnd, swHideWin)
+		return 0
+	case wmAppQuitLoop:
+		procPostQuitMessage.Call(0)
+		return 0
+	}
+	ret, _, _ := procDefWindowProcWHook.Call(hwnd, uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func createCoverWindow() uintptr {
+	hInst, _, _ := procGetModuleHandleWHook.Call(0)
+	className, err := syscall.UTF16PtrFromString("MiniKVMCursorCover")
+	if err != nil {
+		return 0
+	}
+	coverClassOnce.Do(func() {
+		coverWndProcCB = syscall.NewCallback(coverWndProc)
+		wc := coverWndClassExW{
+			CbSize:        uint32(unsafe.Sizeof(coverWndClassExW{})),
+			LpfnWndProc:   coverWndProcCB,
+			HInstance:     hInst,
+			LpszClassName: className,
+		}
+		procRegisterClassExWHook.Call(uintptr(unsafe.Pointer(&wc)))
+	})
+	exStyle := uintptr(wsExTopMost | wsExToolWindow | wsExLayered | wsExNoActivate)
+	hwnd, _, _ := procCreateWindowExWHook.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(className)),
+		0,
+		uintptr(wsPopup),
+		0, 0, 100, 100,
+		0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		return 0
+	}
+	// Alpha=1 (0.4% opacity) is visually invisible while still receiving WM_SETCURSOR hit-tests.
+	procSetLayeredWinAttr.Call(hwnd, 0, 1, lwaAlpha)
+	return hwnd
 }
 
 func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {

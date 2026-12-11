@@ -42,9 +42,11 @@ static void mk_warp_to_entry_edge(int fromRightEdge, double normY) {
     if (normY < 0.0) normY = 0.0;
     if (normY > 1.0) normY = 1.0;
 
-    // Place cursor 40px inside the screen so deceleration doesn't bounce back immediately.
+    // Place cursor 40px inside the screen and away from extreme top/bottom corner dead-zones.
     double x = fromRightEdge ? (b.origin.x + b.size.width - 40.0) : (b.origin.x + 40.0);
     double y = b.origin.y + normY * (b.size.height - 1.0);
+    if (y < b.origin.y + 12.0) y = b.origin.y + 12.0;
+    if (y > b.origin.y + b.size.height - 13.0) y = b.origin.y + b.size.height - 13.0;
     CGPoint pt = CGPointMake(x, y);
 
     CGAssociateMouseAndMouseCursorPosition(true);
@@ -96,8 +98,8 @@ static int mk_move_mouse_relative(int dx, int dy, int buttonDown, int returnEdge
     if (ny < minY) ny = minY;
     if (ny > maxY) ny = maxY;
 
-    // Ignore top/bottom 24px corners to protect Apple menu and Control Center.
-    int inCorner = (ny <= minY + 24.0 || ny >= maxY - 24.0);
+    // Ignore only extreme 6px top/bottom corners so bottom-area crossing never gets stuck.
+    int inCorner = (ny <= minY + 6.0 || ny >= maxY - 6.0);
     double normY = (bounds.size.height > 1.0) ? ((ny - minY) / (bounds.size.height - 1.0)) : 0.5;
 
     if (allowReturn && !inCorner && buttonDown == 0) {

@@ -122,7 +122,7 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	sx, sy := c.savedX, c.savedY
 	c.mu.Unlock()
 
-	vLeft, vTop, vRight, _, vHeight := winVirtualBounds()
+	vLeft, vTop, vRight, vBottom, vHeight := winVirtualBounds()
 	if !viaHotkey {
 		if normY < 0 {
 			normY = 0
@@ -131,6 +131,12 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 			normY = 1
 		}
 		y := vTop + int32(normY*float64(vHeight-1))
+		if y < vTop+12 {
+			y = vTop + 12
+		}
+		if y > vBottom-12 {
+			y = vBottom - 12
+		}
 		if masterEdge == "left" {
 			procSetCursorPos.Call(uintptr(vRight-40), uintptr(y))
 		} else if masterEdge == "right" {

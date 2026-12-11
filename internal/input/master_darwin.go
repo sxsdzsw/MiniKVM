@@ -25,7 +25,7 @@ import (
 	"minikvm/internal/proto"
 )
 
-const cornerDeadZoneMac = 24.0
+const cornerDeadZoneMac = 6.0
 
 type MasterCallbacks struct {
 	OnEscapeSlot  func(slot int)
