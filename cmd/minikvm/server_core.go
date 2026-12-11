@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
@@ -77,11 +78,12 @@ func (a *miniKVMApp) startServerCore() error {
 			a.mu.Lock()
 			inv := a.settings.InvertScroll
 			a.mu.Unlock()
-			if inv {
-				ev.DY = -ev.DY
-				ev.DX = -ev.DX
-			}
 			if peer, ok := a.activePeer(); ok {
+				// Only invert scroll across different OS families (Win <-> Mac), not Win->Win or Mac->Mac.
+				if inv && peer.Platform != "" && peer.Platform != runtime.GOOS {
+					ev.DY = -ev.DY
+					ev.DX = -ev.DX
+				}
 				_ = peer.SendJSON(proto.PacketMouseWheel, ev)
 			}
 		},

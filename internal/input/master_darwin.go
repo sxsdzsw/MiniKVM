@@ -1,0 +1,346 @@
+//go:build darwin
+
+package input
+
+/*
+#cgo LDFLAGS: -framework CoreGraphics -framework ApplicationServices -framework CoreFoundation
+#include <stdint.h>
+
+extern int mk_master_run_tap(void);
+extern void mk_master_stop_tap(void);
+extern void mk_master_set_remote_cursor(int remote);
+extern void mk_master_warp_to_edge(int isRight, double normY);
+extern void mk_lock_screen_now(void);
+*/
+import "C"
+
+import (
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"minikvm/internal/proto"
+)
+
+const cornerDeadZoneMac = 24.0
+
+type MasterCallbacks struct {
+	OnEscapeSlot  func(slot int)
+	OnEdgeHit     func(edge string, normY float64)
+	OnLockAll     func()
+	OnLocalPaste  func()
+	OnKeyProbe    func(vk, scan uint32, down bool)
+	OnMouseMove   func(dx, dy int32)
+	OnMouseButton func(ev proto.MouseButtonEvent)
+	OnMouseWheel  func(ev proto.MouseWheelEvent)
+	OnKey         func(ev proto.KeyEvent)
+	OnMediaKey    func(ev proto.MediaKeyEvent)
+}
+
+type MasterHook struct {
+	cb            MasterCallbacks
+	remoteActive  atomic.Bool
+	switchDelayMs atomic.Int64
+	ctrlAsCmd     atomic.Bool
+
+	mu            sync.Mutex
+	lastFlags     uint64
+	edgeStartSide string
+	edgeTimer     *time.Timer
+	cooldownUntil time.Time
+}
+
+var (
+	darwinMasterMu sync.Mutex
+	darwinMaster   *MasterHook
+)
+
+func EnableDPIAwareness() {}
+
+func LockWorkStation() {
+	C.mk_lock_screen_now()
+}
+
+func NewMasterHook(ctrlAsCmd bool, cb MasterCallbacks) *MasterHook {
+	h := &MasterHook{cb: cb}
+	h.ctrlAsCmd.Store(ctrlAsCmd)
+	h.switchDelayMs.Store(0)
+	return h
+}
+
+func (h *MasterHook) SetCtrlAsCmd(v bool) { h.ctrlAsCmd.Store(v) }
+func (h *MasterHook) SetKeyProbe(_ bool)  {}
+
+func (h *MasterHook) SetSwitchDelayMs(ms int) {
+	if ms < 0 {
+		ms = 0
+	}
+	h.switchDelayMs.Store(int64(ms))
+}
+
+func (h *MasterHook) cancelEdgeTimerLocked() {
+	if h.edgeTimer != nil {
+		h.edgeTimer.Stop()
+		h.edgeTimer = nil
+	}
+	h.edgeStartSide = ""
+}
+
+func (h *MasterHook) SetRemoteActive(remote bool) {
+	if remote {
+		h.mu.Lock()
+		h.cancelEdgeTimerLocked()
+		h.mu.Unlock()
+		C.mk_master_set_remote_cursor(1)
+		h.remoteActive.Store(true)
+	} else {
+		h.mu.Lock()
+		h.cancelEdgeTimerLocked()
+		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
+		h.mu.Unlock()
+		h.remoteActive.Store(false)
+		C.mk_master_set_remote_cursor(0)
+	}
+}
+
+func (h *MasterHook) WarpToEdge(edge string, normY float64) {
+	h.mu.Lock()
+	h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
+	h.cancelEdgeTimerLocked()
+	h.mu.Unlock()
+	if edge == "right" {
+		C.mk_master_warp_to_edge(1, C.double(normY))
+	} else if edge == "left" {
+		C.mk_master_warp_to_edge(0, C.double(normY))
+	}
+}
+
+func (h *MasterHook) Run(ctx context.Context) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !CheckAccessibility(true) {
+		return errors.New("macOS 尚未授予辅助功能权限，无法启动主控模式")
+	}
+
+	darwinMasterMu.Lock()
+	darwinMaster = h
+	darwinMasterMu.Unlock()
+	defer func() {
+		darwinMasterMu.Lock()
+		if darwinMaster == h {
+			darwinMaster = nil
+		}
+		darwinMasterMu.Unlock()
+	}()
+
+	go func() {
+		<-ctx.Done()
+		C.mk_master_stop_tap()
+	}()
+
+	if rc := C.mk_master_run_tap(); rc != 0 {
+		return errors.New("创建 macOS 事件钩子失败，请确认已授予「辅助功能」权限")
+	}
+	return nil
+}
+
+//export goDarwinMasterEvent
+func goDarwinMasterEvent(
+	evType C.int,
+	x, y C.double,
+	dx, dy C.int64_t,
+	button, down C.int,
+	keycode C.uint16_t,
+	flags C.uint64_t,
+	minX, minY, maxX, maxY C.double,
+) C.int {
+	darwinMasterMu.Lock()
+	h := darwinMaster
+	darwinMasterMu.Unlock()
+	if h == nil {
+		return 0
+	}
+
+	mods := cgFlagsToProtoMods(uint64(flags))
+
+	// Escape hatch: Ctrl + Option + Shift + 1/2/3 works in both local and remote modes.
+	if evType == 4 && down != 0 && (mods&(proto.ModControl|proto.ModOption|proto.ModShift)) == (proto.ModControl|proto.ModOption|proto.ModShift) {
+		switch uint16(keycode) {
+		case MacKey1:
+			if h.cb.OnEscapeSlot != nil {
+				go h.cb.OnEscapeSlot(1)
+			}
+			return 1
+		case MacKey2:
+			if h.cb.OnEscapeSlot != nil {
+				go h.cb.OnEscapeSlot(2)
+			}
+			return 1
+		case MacKey3:
+			if h.cb.OnEscapeSlot != nil {
+				go h.cb.OnEscapeSlot(3)
+			}
+			return 1
+		}
+	}
+
+	// Sync lock hotkey on Mac: Ctrl + Cmd + Q
+	if evType == 4 && down != 0 && uint16(keycode) == MacKeyQ && (mods&(proto.ModControl|proto.ModCommand)) == (proto.ModControl|proto.ModCommand) {
+		if h.cb.OnLockAll != nil {
+			go h.cb.OnLockAll()
+		}
+		return 0
+	}
+
+	if !h.remoteActive.Load() {
+		if evType == 1 && h.cb.OnEdgeHit != nil {
+			h.checkEdge(float64(x), float64(y), int64(dx), float64(minX), float64(minY), float64(maxX), float64(maxY))
+		} else if evType == 4 && down != 0 && uint16(keycode) == MacKeyV && (mods&proto.ModCommand) != 0 {
+			if h.cb.OnLocalPaste != nil {
+				go h.cb.OnLocalPaste()
+			}
+		}
+		return 0
+	}
+
+	switch evType {
+	case 1: // Mouse move / drag
+		if (dx != 0 || dy != 0) && h.cb.OnMouseMove != nil {
+			h.cb.OnMouseMove(int32(dx), int32(dy))
+		}
+		return 1
+	case 2: // Mouse button
+		if h.cb.OnMouseButton != nil {
+			h.cb.OnMouseButton(proto.MouseButtonEvent{
+				Button: proto.MouseButton(button),
+				Down:   down != 0,
+			})
+		}
+		return 1
+	case 3: // Scroll wheel
+		if (dx != 0 || dy != 0) && h.cb.OnMouseWheel != nil {
+			h.cb.OnMouseWheel(proto.MouseWheelEvent{DX: int32(dx), DY: int32(dy)})
+		}
+		return 1
+	case 4: // Key down / up
+		if h.cb.OnKey != nil {
+			vk, _ := MapMacKeyToWinVK(uint16(keycode))
+			h.cb.OnKey(proto.KeyEvent{
+				SourceOS:   "darwin",
+				MacKeyCode: uint16(keycode),
+				WinVK:      vk,
+				Down:       down != 0,
+				Modifiers:  mods,
+			})
+		}
+		return 1
+	case 5: // Modifier flags changed
+		h.mu.Lock()
+		prev := h.lastFlags
+		h.lastFlags = uint64(flags)
+		h.mu.Unlock()
+		isDown := uint64(flags) > prev
+		if h.cb.OnKey != nil {
+			vk, _ := MapMacKeyToWinVK(uint16(keycode))
+			h.cb.OnKey(proto.KeyEvent{
+				SourceOS:   "darwin",
+				MacKeyCode: uint16(keycode),
+				WinVK:      vk,
+				Down:       isDown,
+				Modifiers:  mods,
+			})
+		}
+		return 1
+	}
+	return 0
+}
+
+func (h *MasterHook) checkEdge(x, y float64, dx int64, minX, minY, maxX, maxY float64) {
+	now := time.Now()
+	delay := time.Duration(h.switchDelayMs.Load()) * time.Millisecond
+
+	h.mu.Lock()
+	if now.Before(h.cooldownUntil) {
+		h.cancelEdgeTimerLocked()
+		h.mu.Unlock()
+		return
+	}
+	if y <= minY+cornerDeadZoneMac || y >= maxY-cornerDeadZoneMac {
+		h.cancelEdgeTimerLocked()
+		h.mu.Unlock()
+		return
+	}
+
+	var side string
+	if x <= minX+2 && dx <= 0 {
+		side = "left"
+	} else if x >= maxX-2 && dx >= 0 {
+		side = "right"
+	}
+	if side == "" {
+		h.cancelEdgeTimerLocked()
+		h.mu.Unlock()
+		return
+	}
+
+	normY := 0.5
+	if maxY > minY {
+		normY = (y - minY) / (maxY - minY)
+	}
+
+	if delay <= 0 {
+		h.cancelEdgeTimerLocked()
+		h.cooldownUntil = now.Add(200 * time.Millisecond)
+		h.mu.Unlock()
+		go h.cb.OnEdgeHit(side, normY)
+		return
+	}
+
+	if h.edgeStartSide == side && h.edgeTimer != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.cancelEdgeTimerLocked()
+	h.edgeStartSide = side
+	capturedSide := side
+	capturedNormY := normY
+	h.edgeTimer = time.AfterFunc(delay, func() {
+		h.mu.Lock()
+		if h.remoteActive.Load() || h.edgeStartSide != capturedSide {
+			h.mu.Unlock()
+			return
+		}
+		h.cancelEdgeTimerLocked()
+		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
+		h.mu.Unlock()
+		h.cb.OnEdgeHit(capturedSide, capturedNormY)
+	})
+	h.mu.Unlock()
+}
+
+func cgFlagsToProtoMods(f uint64) proto.ModifierFlags {
+	const (
+		maskShift   = 1 << 17
+		maskControl = 1 << 18
+		maskOption  = 1 << 19
+		maskCommand = 1 << 20
+	)
+	var m proto.ModifierFlags
+	if f&maskShift != 0 {
+		m |= proto.ModShift
+	}
+	if f&maskControl != 0 {
+		m |= proto.ModControl
+	}
+	if f&maskOption != 0 {
+		m |= proto.ModOption
+	}
+	if f&maskCommand != 0 {
+		m |= proto.ModCommand
+	}
+	return m
+}

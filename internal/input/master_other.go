@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package input
 
@@ -24,14 +24,14 @@ type MasterCallbacks struct {
 
 type MasterHook struct{}
 
+func EnableDPIAwareness()                             {}
+func LockWorkStation()                                {}
 func NewMasterHook(_ bool, _ MasterCallbacks) *MasterHook { return &MasterHook{} }
-func EnableDPIAwareness()                                 {}
-func LockWorkStation()                                    {}
-func (h *MasterHook) SetCtrlAsCmd(_ bool)                 {}
-func (h *MasterHook) SetSwitchDelayMs(_ int)              {}
-func (h *MasterHook) SetKeyProbe(_ bool)                  {}
-func (h *MasterHook) SetRemoteActive(_ bool)              {}
-func (h *MasterHook) WarpToEdge(_ string, _ float64)      {}
-func (h *MasterHook) Run(_ context.Context) error {
-	return errors.New("minikvm master hook is only supported on Windows 11")
+func (*MasterHook) SetCtrlAsCmd(_ bool)               {}
+func (*MasterHook) SetSwitchDelayMs(_ int)            {}
+func (*MasterHook) SetKeyProbe(_ bool)                {}
+func (*MasterHook) SetRemoteActive(_ bool)            {}
+func (*MasterHook) WarpToEdge(_ string, _ float64)    {}
+func (*MasterHook) Run(_ context.Context) error {
+	return errors.New("master input hook is supported on Windows and macOS")
 }

@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package input
 
@@ -8,12 +8,12 @@ type ClientInjector struct{}
 
 func NewClientInjector() *ClientInjector                  { return &ClientInjector{} }
 func CheckAccessibility(_ bool) bool                      { return true }
-func (c *ClientInjector) SetOnReturnEdge(_ func(float64)) {}
-func (c *ClientInjector) OnFocusEnter(_ string, _ float64, _ bool) {}
-func (c *ClientInjector) OnFocusLeave()                   {}
-func (c *ClientInjector) MoveRelative(_, _ int16)         {}
-func (c *ClientInjector) MouseButton(_ proto.MouseButtonEvent) {}
-func (c *ClientInjector) MouseWheel(_ proto.MouseWheelEvent)   {}
-func (c *ClientInjector) KeyEvent(_ proto.KeyEvent)       {}
-func (c *ClientInjector) MediaKey(_ proto.MediaKeyEvent)  {}
-func (c *ClientInjector) LockScreen()                     {}
+func (*ClientInjector) SetOnReturnEdge(_ func(float64))   {}
+func (*ClientInjector) OnFocusEnter(_ string, _ float64, _ bool) {}
+func (*ClientInjector) OnFocusLeave()                     {}
+func (*ClientInjector) MoveRelative(_, _ int16)           {}
+func (*ClientInjector) MouseButton(_ proto.MouseButtonEvent) {}
+func (*ClientInjector) MouseWheel(_ proto.MouseWheelEvent) {}
+func (*ClientInjector) KeyEvent(_ proto.KeyEvent)         {}
+func (*ClientInjector) MediaKey(_ proto.MediaKeyEvent)    {}
+func (*ClientInjector) LockScreen()                       {}

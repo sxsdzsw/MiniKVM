@@ -229,9 +229,6 @@ func (a *miniKVMApp) SetMode(mode string) error {
 	if mode != "server" && mode != "client" {
 		return fmt.Errorf("无效模式: %s", mode)
 	}
-	if mode == "server" && runtime.GOOS != "windows" {
-		return fmt.Errorf("当前版本服务器模式仅支持 Windows 主控端，macOS 请使用客户端模式")
-	}
 	_ = a.StopService()
 	a.mu.Lock()
 	a.mode = mode
@@ -264,9 +261,6 @@ func (a *miniKVMApp) StartService() error {
 	a.mu.Unlock()
 
 	if mode == "server" {
-		if runtime.GOOS != "windows" {
-			return fmt.Errorf("当前版本服务器模式仅支持 Windows 主控端")
-		}
 		return a.startServerCore()
 	}
 	if targetIP == "" {

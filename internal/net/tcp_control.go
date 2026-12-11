@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 // ControlPeer wraps a TCP connection with TCP_NODELAY enabled and serialized writes.
 type ControlPeer struct {
 	DeviceID string
+	Platform string
 	RemoteIP string
 	UDPPort  int
 	HTTPPort int
@@ -152,6 +154,7 @@ func (s *ControlServer) handleConn(ctx context.Context, conn net.Conn, onFrame F
 	_ = conn.SetReadDeadline(time.Time{})
 
 	peer := newControlPeer(conn, auth.DeviceID, auth.UDPPort, auth.HTTPPort)
+	peer.Platform = auth.Platform
 	s.mu.Lock()
 	if old, ok := s.peers[peer.DeviceID]; ok {
 		_ = old.Close()
@@ -266,6 +269,7 @@ func (c *ControlClient) connectAndServe(ctx context.Context, onFrame FrameHandle
 	if err := peer.SendJSON(proto.PacketAuth, proto.AuthMessage{
 		DeviceID: c.deviceID,
 		Role:     "client",
+		Platform: runtime.GOOS,
 		Secret:   c.sharedSecret,
 		UDPPort:  c.udpPort,
 		HTTPPort: c.httpPort,

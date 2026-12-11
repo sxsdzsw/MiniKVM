@@ -5,13 +5,12 @@ all: build-mac build-win
 test:
 	go test -v ./internal/clip ./internal/config ./internal/input ./internal/proto
 
-# Windows unified GUI executable (no black console window via -H=windowsgui)
+# Single portable Windows executable (no console window, no extra scripts needed)
 build-win:
 	@mkdir -p bin
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" -o bin/MiniKVM.exe ./cmd/minikvm
-	cp scripts/install_win.bat bin/install_win.bat
 
-# macOS unified clickable .app bundle (native NSWindow + WKWebView + menu bar, no Terminal)
+# Single clickable macOS .app bundle (native NSWindow + WKWebView + menu bar)
 build-mac:
 	@mkdir -p bin/MiniKVM.app/Contents/MacOS bin/MiniKVM.app/Contents/Resources
 	CGO_ENABLED=1 go build -trimpath -o bin/MiniKVM.app/Contents/MacOS/MiniKVM ./cmd/minikvm

@@ -339,8 +339,17 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		if act.IsMedia && h.cb.OnMediaKey != nil {
 			h.cb.OnMediaKey(act.Media)
 		} else if !act.IsMedia && h.cb.OnKey != nil {
+			act.Key.SourceOS = "windows"
+			act.Key.WinVK = info.VkCode
 			h.cb.OnKey(act.Key)
 		}
+	} else if h.cb.OnKey != nil {
+		// Forward raw Windows VK so Win->Win clients receive every key losslessly.
+		h.cb.OnKey(proto.KeyEvent{
+			SourceOS: "windows",
+			WinVK:    info.VkCode,
+			Down:     down,
+		})
 	}
 	return 1
 }

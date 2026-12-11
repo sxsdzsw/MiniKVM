@@ -100,7 +100,15 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 			case proto.PacketKeyEvent:
 				var ev proto.KeyEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
-					if ev.Down && ev.MacKeyCode == input.MacKeyV && (ev.Modifiers&proto.ModCommand) != 0 {
+					isPaste := false
+					if ev.Down {
+						if runtime.GOOS == "darwin" && ev.MacKeyCode == input.MacKeyV && (ev.Modifiers&proto.ModCommand) != 0 {
+							isPaste = true
+						} else if runtime.GOOS == "windows" && (ev.WinVK == input.VKV || ev.MacKeyCode == input.MacKeyV) {
+							isPaste = true
+						}
+					}
+					if isPaste {
 						if paths, err := clipMgr.PullPendingFiles(ctx); err != nil {
 							a.addLog("按需拉取文件失败: %v", err)
 						} else if len(paths) > 0 {

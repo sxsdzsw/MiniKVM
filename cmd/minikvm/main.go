@@ -42,10 +42,9 @@ func main() {
 		_ = uiSrv.Close()
 	}()
 
-	// Auto-start server on Windows, or auto-connect client on macOS if server IP was already saved.
+	// Auto-start server mode, or auto-connect client mode if server IP was already saved.
 	app.mu.Lock()
-	autoStart := (app.mode == "server" && runtime.GOOS == "windows") ||
-		(app.mode == "client" && app.targetServerIP != "")
+	autoStart := app.mode == "server" || (app.mode == "client" && app.targetServerIP != "")
 	app.mu.Unlock()
 	if autoStart {
 		_ = app.StartService()

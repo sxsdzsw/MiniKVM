@@ -138,6 +138,7 @@ func WriteJSONFrame(w io.Writer, ptype PacketType, v any) error {
 type AuthMessage struct {
 	DeviceID string `json:"device_id"`
 	Role     string `json:"role"`
+	Platform string `json:"platform,omitempty"`
 	Secret   string `json:"secret"`
 	UDPPort  int    `json:"udp_port"`
 	HTTPPort int    `json:"http_port"`
@@ -159,7 +160,9 @@ type MouseWheelEvent struct {
 }
 
 type KeyEvent struct {
+	SourceOS   string        `json:"source_os,omitempty"`
 	MacKeyCode uint16        `json:"mac_key_code"`
+	WinVK      uint32        `json:"win_vk,omitempty"`
 	Down       bool          `json:"down"`
 	Modifiers  ModifierFlags `json:"modifiers"`
 }

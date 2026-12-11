@@ -388,3 +388,29 @@ var winVKToMacKey = map[uint32]uint16{
 	0x74: 0x60, 0x75: 0x61, 0x76: 0x62, 0x77: 0x64,
 	0x78: 0x65, 0x79: 0x6D, 0x7A: 0x67, 0x7B: 0x6F,
 }
+
+var macKeyToWinVK map[uint16]uint32
+
+func init() {
+	macKeyToWinVK = make(map[uint16]uint32, len(winVKToMacKey)+8)
+	for vk, mk := range winVKToMacKey {
+		if _, exists := macKeyToWinVK[mk]; !exists {
+			macKeyToWinVK[mk] = vk
+		}
+	}
+	macKeyToWinVK[MacKeyShift] = VKLShift
+	macKeyToWinVK[0x3C] = VKRShift
+	macKeyToWinVK[MacKeyControl] = VKLControl
+	macKeyToWinVK[0x3E] = VKRControl
+	macKeyToWinVK[MacKeyOption] = VKLMenu
+	macKeyToWinVK[0x3D] = VKRMenu
+	macKeyToWinVK[MacKeyCommand] = VKLControl // Mac Cmd maps to Win Ctrl by default
+	macKeyToWinVK[0x36] = VKRControl
+	macKeyToWinVK[0x4C] = VKReturn // Keypad Enter
+}
+
+// MapMacKeyToWinVK converts a macOS Carbon keycode into a Windows Virtual-Key code.
+func MapMacKeyToWinVK(macCode uint16) (uint32, bool) {
+	vk, ok := macKeyToWinVK[macCode]
+	return vk, ok
+}
