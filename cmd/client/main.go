@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
+	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"minikvm/internal/clip"
@@ -18,24 +23,117 @@ import (
 	"minikvm/internal/tray"
 )
 
+const defaultLANSecret = "minikvm-lan-default"
+
+type savedClientState struct {
+	MasterHost string `json:"master_host"`
+}
+
 func init() {
 	// macOS AppKit (NSStatusBar) must run on the initial OS main thread.
 	runtime.LockOSThread()
 }
 
+func stateFilePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".minikvm-client.json"
+	}
+	return filepath.Join(home, ".minikvm-client.json")
+}
+
+func loadSavedMasterIP() string {
+	b, err := os.ReadFile(stateFilePath())
+	if err != nil {
+		return ""
+	}
+	var st savedClientState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(st.MasterHost)
+}
+
+func saveMasterIP(ip string) {
+	b, _ := json.MarshalIndent(savedClientState{MasterHost: ip}, "", "  ")
+	_ = os.WriteFile(stateFilePath(), b, 0o600)
+}
+
+func promptMasterIP(headless bool, defaultIP string) string {
+	if !headless && runtime.GOOS == "darwin" {
+		script := fmt.Sprintf(
+			`text returned of (display dialog "请输入 Windows 主控端的局域网 IP 地址：" default answer %q with title "MiniKVM Client" buttons {"取消", "连接"} default button "连接")`,
+			defaultIP,
+		)
+		out, err := exec.Command("osascript", "-e", script).Output()
+		if err == nil {
+			ip := strings.TrimSpace(string(out))
+			if ip != "" {
+				return ip
+			}
+		}
+	}
+
+	fmt.Printf("请输入 Windows 主控端的局域网 IP（例如 192.168.1.100）: ")
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	return strings.TrimSpace(line)
+}
+
+func resolveClientConfig(cfgPath, masterFlag, secretFlag string, headless bool) *config.Config {
+	if cfgPath != "" {
+		if _, err := os.Stat(cfgPath); err == nil {
+			if cfg, err := config.Load(cfgPath); err == nil && cfg.Device.Role == "client" {
+				if masterFlag != "" {
+					cfg.Master.Host = masterFlag
+				}
+				return cfg
+			}
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	hostName, err := os.Hostname()
+	if err != nil || hostName == "" {
+		hostName = "mac-client"
+	}
+	hostName = strings.TrimSuffix(hostName, ".local")
+	cfg.Device.ID = hostName
+	cfg.Device.Role = "client"
+	cfg.Device.SharedSecret = defaultLANSecret
+	if secretFlag != "" {
+		cfg.Device.SharedSecret = secretFlag
+	}
+
+	masterIP := strings.TrimSpace(masterFlag)
+	if masterIP == "" {
+		masterIP = loadSavedMasterIP()
+	}
+	if masterIP == "" {
+		masterIP = promptMasterIP(headless, "")
+	}
+	if masterIP == "" {
+		log.Fatalf("[client] 未提供 Windows 主控端 IP，已退出")
+	}
+	saveMasterIP(masterIP)
+	cfg.Master.Host = masterIP
+	return cfg
+}
+
 func main() {
-	cfgPath := flag.String("config", "config.yaml", "path to MiniKVM config.yaml")
-	publicIP := flag.String("advertise-ip", "", "LAN IP advertised in lazy file download URLs (optional)")
+	cfgPath := flag.String("config", "config.yaml", "optional path to config.yaml")
+	masterIP := flag.String("master", "", "Windows Master LAN IP (only required on first run)")
+	secret := flag.String("secret", "", "optional shared LAN secret override")
 	headless := flag.Bool("headless", false, "run without macOS menu bar icon")
 	flag.Parse()
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		log.Fatalf("[client] load config: %v", err)
+	// Also allow passing master IP directly as positional arg: ./minikvm-client 192.168.1.100
+	ipArg := *masterIP
+	if ipArg == "" && flag.NArg() > 0 {
+		ipArg = flag.Arg(0)
 	}
-	if cfg.Device.Role != "client" {
-		log.Fatalf("[client] config device.role must be 'client', got %q", cfg.Device.Role)
-	}
+
+	cfg := resolveClientConfig(*cfgPath, ipArg, *secret, *headless)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -44,17 +142,15 @@ func main() {
 
 	udpListen := fmt.Sprintf(":%d", cfg.Network.UDPPort)
 	httpListen := fmt.Sprintf(":%d", cfg.Network.HTTPPort)
-	advertiseHost := *publicIP
-	if advertiseHost == "" {
-		advertiseHost = "127.0.0.1"
-	}
-	publicHTTPHost := fmt.Sprintf("%s:%d", advertiseHost, cfg.Network.HTTPPort)
+	localIP := netchan.DetectOutboundIP(cfg.Master.Host)
+	publicHTTPHost := fmt.Sprintf("%s:%d", localIP, cfg.Network.HTTPPort)
 
-	masterTCP := fmt.Sprintf("%s:%d", cfg.Master.Host, cfg.Master.TCPPort)
+	masterTCP := fmt.Sprintf("%s:%d", cfg.Master.Host, cfg.Network.TCPPort)
 	tcpClient := netchan.NewControlClient(
 		masterTCP,
 		cfg.Device.ID,
 		cfg.Device.SharedSecret,
+		cfg.Network.UDPPort,
 		cfg.Network.HTTPPort,
 		cfg.Network.HeartbeatSec,
 	)
@@ -73,10 +169,8 @@ func main() {
 		},
 	)
 
-	// Channel 1: UDP mouse movement receiver (zero head-of-line blocking).
 	mouseRecv := netchan.NewMouseReceiver(udpListen)
 	go func() {
-		log.Printf("[client] UDP mouse receiver listening on %s", udpListen)
 		if err := mouseRecv.Serve(ctx, func(dx, dy int16) {
 			injector.MoveRelative(dx, dy)
 		}); err != nil {
@@ -84,9 +178,7 @@ func main() {
 		}
 	}()
 
-	// Channel 3: Isolated rate-limited HTTP file server for lazy transfer.
 	go func() {
-		log.Printf("[client] HTTP file server listening on %s (rate limit %d MB/s)", httpListen, cfg.Network.FileRateLimitMBps)
 		if err := fileSrv.Serve(ctx); err != nil {
 			log.Printf("[client] HTTP file server error: %v", err)
 		}
@@ -96,8 +188,8 @@ func main() {
 		go clipMgr.Run(ctx)
 	}
 
-	// Channel 2: TCP_NODELAY control & keyboard/clipboard channel.
-	log.Printf("[client] MiniKVM Client %q connecting to master %s ...", cfg.Device.ID, masterTCP)
+	log.Printf("[client] MiniKVM Client %q (本机IP: %s) 正在连接 Master %s ...", cfg.Device.ID, localIP, masterTCP)
+
 	runTCP := func() {
 		tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
 			switch ptype {
@@ -114,7 +206,6 @@ func main() {
 			case proto.PacketKeyEvent:
 				var ev proto.KeyEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
-					// Lazy file transfer: when Cmd+V is pressed, pull pending files before injecting paste.
 					if ev.Down && ev.MacKeyCode == input.MacKeyV && (ev.Modifiers&proto.ModCommand) != 0 {
 						if paths, err := clipMgr.PullPendingFiles(ctx); err != nil {
 							log.Printf("[client] lazy file pull failed: %v", err)
@@ -134,9 +225,9 @@ func main() {
 				if err := json.Unmarshal(payload, &ev); err == nil {
 					log.Printf("[client] focus active=%v edge=%q", ev.Active, ev.Edge)
 					if ev.Active {
-						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s) — Active", cfg.Device.ID))
+						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s -> %s) — Active", cfg.Device.ID, cfg.Master.Host))
 					} else {
-						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s) — Standby", cfg.Device.ID))
+						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s -> %s) — Standby", cfg.Device.ID, cfg.Master.Host))
 					}
 				}
 			case proto.PacketClipSync:
@@ -156,7 +247,7 @@ func main() {
 	go runTCP()
 	tray.Run(ctx, tray.Options{
 		Title:   "MK",
-		Tooltip: fmt.Sprintf("MiniKVM (%s) — Standby", cfg.Device.ID),
+		Tooltip: fmt.Sprintf("MiniKVM (%s -> %s) — Standby", cfg.Device.ID, cfg.Master.Host),
 		OnQuit:  stop,
 	})
 }

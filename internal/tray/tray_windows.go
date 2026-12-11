@@ -54,10 +54,11 @@ const (
 	tpmRightBtn = 0x0002
 	idiApp      = 32512
 
-	cmdSlot1 = 1001
-	cmdSlot2 = 1002
-	cmdSlot3 = 1003
-	cmdQuit  = 1099
+	cmdSlot1    = 1001
+	cmdSlot2    = 1002
+	cmdSlot3    = 1003
+	cmdSwapEdge = 1004
+	cmdQuit     = 1099
 )
 
 type wndClassExW struct {
@@ -218,6 +219,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			if opts.OnSwitchSlot != nil {
 				go opts.OnSwitchSlot(3)
 			}
+		case cmdSwapEdge:
+			if opts.OnSwapEdges != nil {
+				go opts.OnSwapEdges()
+			}
 		case cmdQuit:
 			if opts.OnQuit != nil {
 				go opts.OnQuit()
@@ -248,6 +253,7 @@ func showContextMenu(hwnd uintptr) {
 		appendMenuItem(menu, cmdSlot1, "Windows Master (Ctrl+Alt+Shift+1)")
 		appendMenuItem(menu, cmdSlot2, "Mac 1 (Ctrl+Alt+Shift+2)")
 		appendMenuItem(menu, cmdSlot3, "Mac 2 (Ctrl+Alt+Shift+3)")
+		appendMenuItem(menu, cmdSwapEdge, "Swap Left / Right Edges")
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	}
 	appendMenuItem(menu, cmdQuit, "Quit MiniKVM")

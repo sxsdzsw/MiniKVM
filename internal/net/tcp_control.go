@@ -17,22 +17,30 @@ import (
 type ControlPeer struct {
 	DeviceID string
 	RemoteIP string
+	UDPPort  int
 	HTTPPort int
 
 	conn net.Conn
 	wmu  sync.Mutex
 }
 
-func newControlPeer(conn net.Conn, deviceID string, httpPort int) *ControlPeer {
+func newControlPeer(conn net.Conn, deviceID string, udpPort, httpPort int) *ControlPeer {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 	}
 	remoteIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	if udpPort <= 0 {
+		udpPort = 24801
+	}
+	if httpPort <= 0 {
+		httpPort = 24802
+	}
 	return &ControlPeer{
 		DeviceID: deviceID,
 		RemoteIP: remoteIP,
+		UDPPort:  udpPort,
 		HTTPPort: httpPort,
 		conn:     conn,
 	}
@@ -54,8 +62,10 @@ type FrameHandler func(peer *ControlPeer, ptype proto.PacketType, payload []byte
 
 // ControlServer runs on the Windows Master to accept authenticated macOS Clients.
 type ControlServer struct {
-	addr   string
-	secret string
+	addr         string
+	secret       string
+	OnConnect    func(peer *ControlPeer)
+	OnDisconnect func(peer *ControlPeer)
 
 	mu    sync.RWMutex
 	peers map[string]*ControlPeer
@@ -141,7 +151,7 @@ func (s *ControlServer) handleConn(ctx context.Context, conn net.Conn, onFrame F
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	peer := newControlPeer(conn, auth.DeviceID, auth.HTTPPort)
+	peer := newControlPeer(conn, auth.DeviceID, auth.UDPPort, auth.HTTPPort)
 	s.mu.Lock()
 	if old, ok := s.peers[peer.DeviceID]; ok {
 		_ = old.Close()
@@ -149,7 +159,10 @@ func (s *ControlServer) handleConn(ctx context.Context, conn net.Conn, onFrame F
 	s.peers[peer.DeviceID] = peer
 	s.mu.Unlock()
 
-	log.Printf("[tcp] client %q connected from %s", peer.DeviceID, conn.RemoteAddr())
+	log.Printf("[tcp] client %q connected from %s (udp=%d, http=%d)", peer.DeviceID, peer.RemoteIP, peer.UDPPort, peer.HTTPPort)
+	if s.OnConnect != nil {
+		s.OnConnect(peer)
+	}
 
 	defer func() {
 		s.mu.Lock()
@@ -158,6 +171,9 @@ func (s *ControlServer) handleConn(ctx context.Context, conn net.Conn, onFrame F
 		}
 		s.mu.Unlock()
 		log.Printf("[tcp] client %q disconnected", peer.DeviceID)
+		if s.OnDisconnect != nil {
+			s.OnDisconnect(peer)
+		}
 	}()
 
 	for {
@@ -184,6 +200,7 @@ type ControlClient struct {
 	masterAddr   string
 	deviceID     string
 	sharedSecret string
+	udpPort      int
 	httpPort     int
 	heartbeatSec int
 
@@ -191,14 +208,21 @@ type ControlClient struct {
 	peer *ControlPeer
 }
 
-func NewControlClient(masterAddr, deviceID, sharedSecret string, httpPort, heartbeatSec int) *ControlClient {
+func NewControlClient(masterAddr, deviceID, sharedSecret string, udpPort, httpPort, heartbeatSec int) *ControlClient {
 	if heartbeatSec <= 0 {
 		heartbeatSec = 3
+	}
+	if udpPort <= 0 {
+		udpPort = 24801
+	}
+	if httpPort <= 0 {
+		httpPort = 24802
 	}
 	return &ControlClient{
 		masterAddr:   masterAddr,
 		deviceID:     deviceID,
 		sharedSecret: sharedSecret,
+		udpPort:      udpPort,
 		httpPort:     httpPort,
 		heartbeatSec: heartbeatSec,
 	}
@@ -238,11 +262,12 @@ func (c *ControlClient) connectAndServe(ctx context.Context, onFrame FrameHandle
 	}
 	defer conn.Close()
 
-	peer := newControlPeer(conn, "master", 0)
+	peer := newControlPeer(conn, "master", 24801, 24802)
 	if err := peer.SendJSON(proto.PacketAuth, proto.AuthMessage{
 		DeviceID: c.deviceID,
 		Role:     "client",
 		Secret:   c.sharedSecret,
+		UDPPort:  c.udpPort,
 		HTTPPort: c.httpPort,
 	}); err != nil {
 		return fmt.Errorf("send auth: %w", err)

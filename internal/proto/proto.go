@@ -152,6 +152,7 @@ type AuthMessage struct {
 	DeviceID string `json:"device_id"`
 	Role     string `json:"role"`
 	Secret   string `json:"secret"`
+	UDPPort  int    `json:"udp_port"`
 	HTTPPort int    `json:"http_port"`
 }
 
