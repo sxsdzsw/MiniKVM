@@ -24,7 +24,6 @@ static int mk_check_accessibility(int prompt) {
     return AXIsProcessTrusted() ? 1 : 0;
 }
 
-// Computes the union bounding box of all active displays on macOS.
 static CGRect mk_all_displays_bounds(void) {
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
@@ -43,7 +42,8 @@ static void mk_warp_to_entry_edge(int fromRightEdge, double normY) {
     if (normY < 0.0) normY = 0.0;
     if (normY > 1.0) normY = 1.0;
 
-    double x = fromRightEdge ? (b.origin.x + b.size.width - 8.0) : (b.origin.x + 8.0);
+    // Place cursor 40px inside the screen so deceleration doesn't bounce back immediately.
+    double x = fromRightEdge ? (b.origin.x + b.size.width - 40.0) : (b.origin.x + 40.0);
     double y = b.origin.y + normY * (b.size.height - 1.0);
     CGPoint pt = CGPointMake(x, y);
 
@@ -56,9 +56,29 @@ static void mk_warp_to_entry_edge(int fromRightEdge, double normY) {
     }
 }
 
+static void mk_park_cursor_away_from_edge(int returnEdge) {
+    if (returnEdge == 0) return;
+    CGEventRef cur = CGEventCreate(NULL);
+    CGPoint pt = CGEventGetLocation(cur);
+    CFRelease(cur);
+
+    CGRect b = mk_all_displays_bounds();
+    double minX = b.origin.x;
+    double maxX = b.origin.x + b.size.width - 1.0;
+    double nx = pt.x;
+    if (returnEdge == 2 && nx > maxX - 40.0) {
+        nx = maxX - 40.0;
+    } else if (returnEdge == 1 && nx < minX + 40.0) {
+        nx = minX + 40.0;
+    } else {
+        return;
+    }
+    CGWarpMouseCursorPosition(CGPointMake(nx, pt.y));
+}
+
 // Moves cursor by (dx, dy). Returns 1 if it crossed the return edge (and sets *outNormY).
 // returnEdge: 0=none, 1=left edge returns to Master, 2=right edge returns to Master.
-static int mk_move_mouse_relative(int dx, int dy, int buttonDown, int returnEdge, double *outNormY) {
+static int mk_move_mouse_relative(int dx, int dy, int buttonDown, int returnEdge, int allowReturn, double *outNormY) {
     CGEventRef cur = CGEventCreate(NULL);
     CGPoint pt = CGEventGetLocation(cur);
     CFRelease(cur);
@@ -75,14 +95,19 @@ static int mk_move_mouse_relative(int dx, int dy, int buttonDown, int returnEdge
     if (ny < minY) ny = minY;
     if (ny > maxY) ny = maxY;
 
+    // Ignore top/bottom 24px corners to protect Apple menu and Control Center.
+    int inCorner = (ny <= minY + 24.0 || ny >= maxY - 24.0);
     double normY = (bounds.size.height > 1.0) ? ((ny - minY) / (bounds.size.height - 1.0)) : 0.5;
-    if (returnEdge == 2 && nx >= maxX && dx > 0) {
-        *outNormY = normY;
-        return 1;
-    }
-    if (returnEdge == 1 && nx <= minX && dx < 0) {
-        *outNormY = normY;
-        return 1;
+
+    if (allowReturn && !inCorner && buttonDown == 0) {
+        if (returnEdge == 2 && nx >= maxX && dx > 0) {
+            *outNormY = normY;
+            return 1;
+        }
+        if (returnEdge == 1 && nx <= minX && dx < 0) {
+            *outNormY = normY;
+            return 1;
+        }
     }
 
     if (nx < minX) nx = minX;
@@ -154,23 +179,24 @@ import "C"
 
 import (
 	"sync"
+	"time"
 
 	"minikvm/internal/proto"
 )
 
-// ClientInjector injects keyboard, mouse, media, and lock-screen events on macOS.
 type ClientInjector struct {
-	mu           sync.Mutex
-	activeButton int
-	returnEdge   int // 0=none, 1=left returns to Master, 2=right returns to Master
-	onReturnEdge func(normY float64)
+	mu                 sync.Mutex
+	focused            bool
+	activeButton       int
+	returnEdge         int // 0=none, 1=left returns to Master, 2=right returns to Master
+	returnBlockedUntil time.Time
+	onReturnEdge       func(normY float64)
 }
 
 func NewClientInjector() *ClientInjector {
 	return &ClientInjector{}
 }
 
-// CheckAccessibility verifies macOS Accessibility permission and optionally prompts the user.
 func CheckAccessibility(prompt bool) bool {
 	p := 0
 	if prompt {
@@ -185,48 +211,65 @@ func (c *ClientInjector) SetOnReturnEdge(fn func(normY float64)) {
 	c.mu.Unlock()
 }
 
-// OnFocusEnter configures the return edge and warps the cursor smoothly onto the entry edge.
-// masterEdge is which side of Windows this Mac sits on ("left" -> enter from Mac's right, return on right).
-func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64) {
+// OnFocusEnter sets up the return edge with a 400ms grace period to prevent instant bounce-back.
+func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotkey bool) {
 	c.mu.Lock()
+	c.focused = true
 	switch masterEdge {
 	case "left":
-		c.returnEdge = 2 // Mac is to the left of Win -> right edge returns to Win
+		c.returnEdge = 2
 	case "right":
-		c.returnEdge = 1 // Mac is to the right of Win -> left edge returns to Win
+		c.returnEdge = 1
 	default:
 		c.returnEdge = 0
 	}
+	c.returnBlockedUntil = time.Now().Add(400 * time.Millisecond)
 	c.mu.Unlock()
 
-	if masterEdge == "left" {
-		C.mk_warp_to_entry_edge(1, C.double(normY))
-	} else if masterEdge == "right" {
-		C.mk_warp_to_entry_edge(0, C.double(normY))
+	if !viaHotkey {
+		if masterEdge == "left" {
+			C.mk_warp_to_entry_edge(1, C.double(normY))
+		} else if masterEdge == "right" {
+			C.mk_warp_to_entry_edge(0, C.double(normY))
+		}
 	}
 }
 
 func (c *ClientInjector) OnFocusLeave() {
 	c.mu.Lock()
+	oldEdge := c.returnEdge
+	c.focused = false
 	c.activeButton = 0
 	c.returnEdge = 0
 	c.mu.Unlock()
+	// Park Mac cursor 40px inside the screen so it never stays stuck on the return edge.
+	C.mk_park_cursor_away_from_edge(C.int(oldEdge))
 }
 
 func (c *ClientInjector) MoveRelative(dx, dy int16) {
 	c.mu.Lock()
+	if !c.focused {
+		c.mu.Unlock()
+		return
+	}
 	btn := c.activeButton
 	retEdge := c.returnEdge
+	allowRet := 0
+	if retEdge != 0 && time.Now().After(c.returnBlockedUntil) {
+		allowRet = 1
+	}
 	cb := c.onReturnEdge
 	c.mu.Unlock()
 
 	var outNormY C.double
-	crossed := C.mk_move_mouse_relative(C.int(dx), C.int(dy), C.int(btn), C.int(retEdge), &outNormY)
+	crossed := C.mk_move_mouse_relative(C.int(dx), C.int(dy), C.int(btn), C.int(retEdge), C.int(allowRet), &outNormY)
 	if crossed != 0 && cb != nil {
-		// Prevent duplicate triggers while Master switches focus back.
 		c.mu.Lock()
+		oldEdge := c.returnEdge
+		c.focused = false
 		c.returnEdge = 0
 		c.mu.Unlock()
+		C.mk_park_cursor_away_from_edge(C.int(oldEdge))
 		cb(float64(outNormY))
 	}
 }
@@ -284,7 +327,6 @@ func (c *ClientInjector) MediaKey(ev proto.MediaKeyEvent) {
 	C.mk_post_media_key(C.int(ev.NXKeyType), C.int(down))
 }
 
-// LockScreen locks the macOS session immediately via native login framework.
 func (c *ClientInjector) LockScreen() {
 	C.mk_lock_screen_now()
 }

@@ -195,7 +195,7 @@ func (s *masterState) switchToWindows(returnFromEdge string, normY float64) {
 	}
 }
 
-func (s *masterState) switchToClient(ep *config.ClientEndpoint, masterEdge string, normY float64) {
+func (s *masterState) switchToClient(ep *config.ClientEndpoint, masterEdge string, normY float64, viaHotkey bool) {
 	if ep == nil {
 		return
 	}
@@ -222,16 +222,17 @@ func (s *masterState) switchToClient(ep *config.ClientEndpoint, masterEdge strin
 		}
 	}
 
-	s.mouseUDP.SetTarget(udpAddr)
-	s.hook.SetRemoteActive(true)
-	tray.SetStatus("MK", fmt.Sprintf("MiniKVM Master (%s) — Focus: %s", s.lanIP, ep.Name))
-
+	// Send FocusSwitch before enabling UDP mouse stream so Mac warps and sets focus first.
 	_ = peer.SendJSON(proto.PacketFocusSwitch, proto.FocusSwitchEvent{
 		Active:     true,
 		MasterEdge: masterEdge,
 		EntryNormY: normY,
+		ViaHotkey:  viaHotkey,
 	})
-	s.addLog("焦点切换至 %s (%s:%d, 边缘=%s)", ep.Name, ep.Host, ep.UDPPort, masterEdge)
+	s.mouseUDP.SetTarget(udpAddr)
+	s.hook.SetRemoteActive(true)
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM Master (%s) — Focus: %s", s.lanIP, ep.Name))
+	s.addLog("焦点切换至 %s (%s:%d, 边缘=%s, 快捷键=%v)", ep.Name, ep.Host, ep.UDPPort, masterEdge, viaHotkey)
 }
 
 func (s *masterState) activePeer() (*netchan.ControlPeer, bool) {
@@ -364,7 +365,7 @@ func (s *masterState) FocusDevice(deviceID string) {
 	}
 	s.mu.Unlock()
 	if target != nil {
-		s.switchToClient(target, target.Edge, 0.5)
+		s.switchToClient(target, target.Edge, 0.5, true)
 	}
 }
 

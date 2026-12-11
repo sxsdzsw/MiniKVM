@@ -239,9 +239,9 @@ func main() {
 			case proto.PacketFocusSwitch:
 				var ev proto.FocusSwitchEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
-					log.Printf("[client] focus active=%v edge=%q normY=%.2f", ev.Active, ev.MasterEdge, ev.EntryNormY)
+					log.Printf("[client] focus active=%v edge=%q normY=%.2f viaHotkey=%v", ev.Active, ev.MasterEdge, ev.EntryNormY, ev.ViaHotkey)
 					if ev.Active {
-						injector.OnFocusEnter(ev.MasterEdge, ev.EntryNormY)
+						injector.OnFocusEnter(ev.MasterEdge, ev.EntryNormY, ev.ViaHotkey)
 						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s -> %s) — Active", cfg.Device.ID, cfg.Master.Host))
 					} else {
 						injector.OnFocusLeave()

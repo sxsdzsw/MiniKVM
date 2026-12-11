@@ -16,17 +16,17 @@ import (
 )
 
 var (
-	user32                         = syscall.NewLazyDLL("user32.dll")
-	procSetWindowsHookExW          = user32.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHookEx        = user32.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx             = user32.NewProc("CallNextHookEx")
-	procGetMessageW                = user32.NewProc("GetMessageW")
-	procPostQuitMessage            = user32.NewProc("PostQuitMessage")
-	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
-	procSetCursorPos               = user32.NewProc("SetCursorPos")
-	procLockWorkStation            = user32.NewProc("LockWorkStation")
-	procSetProcessDpiAwarenessCtx  = user32.NewProc("SetProcessDpiAwarenessContext")
-	procSetProcessDPIAware         = user32.NewProc("SetProcessDPIAware")
+	user32                        = syscall.NewLazyDLL("user32.dll")
+	procSetWindowsHookExW         = user32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx       = user32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx            = user32.NewProc("CallNextHookEx")
+	procGetMessageW               = user32.NewProc("GetMessageW")
+	procPostQuitMessage           = user32.NewProc("PostQuitMessage")
+	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
+	procSetCursorPos              = user32.NewProc("SetCursorPos")
+	procLockWorkStation           = user32.NewProc("LockWorkStation")
+	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware        = user32.NewProc("SetProcessDPIAware")
 )
 
 const (
@@ -56,6 +56,9 @@ const (
 	smCYVirtualScreen = 79
 
 	vkSleep uint32 = 0x5F
+
+	// Ignore top/bottom 24px corners so clicking Close (X) or Start menu won't trigger edge switch.
+	cornerDeadZonePx = 24
 )
 
 type point struct {
@@ -87,13 +90,12 @@ type msg struct {
 	Pt      point
 }
 
-// MasterCallbacks receives captured input events from the Windows low-level hooks.
 type MasterCallbacks struct {
-	OnEscapeSlot  func(slot int)                  // 1=Windows, 2=Mac1, 3=Mac2
-	OnEdgeHit     func(edge string, normY float64) // "left" or "right" + vertical ratio [0,1]
-	OnLockAll     func()                          // Triggered by Win+L or hardware lock/sleep key
-	OnLocalPaste  func()                          // Triggered on local Ctrl+V to pull pending lazy files
-	OnKeyProbe    func(vk, scan uint32, down bool) // Optional live keycode inspector for MX Keys top row
+	OnEscapeSlot  func(slot int)
+	OnEdgeHit     func(edge string, normY float64)
+	OnLockAll     func()
+	OnLocalPaste  func()
+	OnKeyProbe    func(vk, scan uint32, down bool)
 	OnMouseMove   func(dx, dy int32)
 	OnMouseButton func(ev proto.MouseButtonEvent)
 	OnMouseWheel  func(ev proto.MouseWheelEvent)
@@ -101,7 +103,6 @@ type MasterCallbacks struct {
 	OnMediaKey    func(ev proto.MediaKeyEvent)
 }
 
-// MasterHook manages Windows WH_MOUSE_LL and WH_KEYBOARD_LL hooks on a dedicated OS thread.
 type MasterHook struct {
 	translator *MXKeysTranslator
 	cb         MasterCallbacks
@@ -110,17 +111,20 @@ type MasterHook struct {
 	keyProbe      atomic.Bool
 	switchDelayMs atomic.Int64
 
-	mu             sync.Mutex
-	mods           WinModState
-	anchorX        int32
-	anchorY        int32
-	vLeft          int32
-	vTop           int32
-	vRight         int32
-	vHeight        int32
-	edgeStartSide  string
-	edgeStartTime  time.Time
-	cooldownUntil  time.Time
+	mu            sync.Mutex
+	mods          WinModState
+	anchorX       int32
+	anchorY       int32
+	vLeft         int32
+	vTop          int32
+	vRight        int32
+	vBottom       int32
+	vHeight       int32
+	lastX         int32
+	hasLastX      bool
+	edgeStartSide string
+	edgeTimer     *time.Timer
+	cooldownUntil time.Time
 }
 
 var activeMasterHook *MasterHook
@@ -130,7 +134,8 @@ func NewMasterHook(ctrlAsCmd bool, cb MasterCallbacks) *MasterHook {
 		translator: NewMXKeysTranslator(ctrlAsCmd),
 		cb:         cb,
 	}
-	h.switchDelayMs.Store(120)
+	// Default 0ms for instant dual-monitor edge crossing; user can raise in Web UI if desired.
+	h.switchDelayMs.Store(0)
 	return h
 }
 
@@ -151,15 +156,11 @@ func (h *MasterHook) SetKeyProbe(v bool) {
 	h.keyProbe.Store(v)
 }
 
-// LockWorkStation locks the local Windows desktop immediately.
 func LockWorkStation() {
 	procLockWorkStation.Call()
 }
 
-// EnableDPIAwareness ensures GetSystemMetrics and WH_MOUSE_LL share exact physical coordinates
-// even on Windows 11 displays with 125%–200% DPI scaling.
 func EnableDPIAwareness() {
-	// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
 	const dpiContextPerMonitorAwareV2 = ^uintptr(3)
 	if procSetProcessDpiAwarenessCtx.Find() == nil {
 		procSetProcessDpiAwarenessCtx.Call(dpiContextPerMonitorAwareV2)
@@ -180,32 +181,40 @@ func (h *MasterHook) refreshScreenMetrics() {
 	h.vLeft = int32(vLeft)
 	h.vTop = int32(vTop)
 	h.vRight = int32(vLeft) + int32(vWidth) - 1
+	h.vBottom = int32(vTop) + int32(vHeight) - 1
 	h.vHeight = int32(vHeight)
 	h.anchorX = int32(vLeft) + int32(vWidth)/2
 	h.anchorY = int32(vTop) + int32(vHeight)/2
 	h.mu.Unlock()
 }
 
-// SetRemoteActive switches between local Windows control and remote Mac control.
+func (h *MasterHook) cancelEdgeTimerLocked() {
+	if h.edgeTimer != nil {
+		h.edgeTimer.Stop()
+		h.edgeTimer = nil
+	}
+	h.edgeStartSide = ""
+}
+
 func (h *MasterHook) SetRemoteActive(remote bool) {
 	if remote {
 		h.refreshScreenMetrics()
 		h.mu.Lock()
 		ax, ay := h.anchorX, h.anchorY
-		h.edgeStartSide = ""
+		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
 		procSetCursorPos.Call(uintptr(ax), uintptr(ay))
 		h.remoteActive.Store(true)
 	} else {
 		h.remoteActive.Store(false)
 		h.mu.Lock()
-		h.edgeStartSide = ""
-		h.cooldownUntil = time.Now().Add(350 * time.Millisecond)
+		h.cancelEdgeTimerLocked()
+		h.hasLastX = false
+		h.cooldownUntil = time.Now().Add(400 * time.Millisecond)
 		h.mu.Unlock()
 	}
 }
 
-// WarpToEdge places the Windows cursor cleanly onto the entry edge when returning from a Mac.
 func (h *MasterHook) WarpToEdge(edge string, normY float64) {
 	h.refreshScreenMetrics()
 	if normY < 0 {
@@ -218,19 +227,20 @@ func (h *MasterHook) WarpToEdge(edge string, normY float64) {
 	h.mu.Lock()
 	x := h.anchorX
 	if edge == "left" {
-		x = h.vLeft + 10
+		x = h.vLeft + 40
 	} else if edge == "right" {
-		x = h.vRight - 10
+		x = h.vRight - 40
 	}
 	y := h.vTop + int32(normY*float64(h.vHeight-1))
-	h.cooldownUntil = time.Now().Add(350 * time.Millisecond)
-	h.edgeStartSide = ""
+	h.lastX = x
+	h.hasLastX = true
+	h.cooldownUntil = time.Now().Add(400 * time.Millisecond)
+	h.cancelEdgeTimerLocked()
 	h.mu.Unlock()
 
 	procSetCursorPos.Call(uintptr(x), uintptr(y))
 }
 
-// Run installs both low-level hooks and pumps the Win32 message loop until ctx is canceled.
 func (h *MasterHook) Run(ctx context.Context) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -296,7 +306,6 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	mods := h.mods
 	h.mu.Unlock()
 
-	// Highest priority 1: Escape hatch hotkeys (Ctrl+Alt+Shift+1/2/3), never forwarded.
 	if slot := h.translator.CheckEscapeHatch(info.VkCode, down, mods); slot != 0 {
 		if h.cb.OnEscapeSlot != nil {
 			go h.cb.OnEscapeSlot(slot)
@@ -304,17 +313,14 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return 1
 	}
 
-	// Highest priority 2: Global Lock All (Win+L or hardware lock/sleep key) locks all 3 computers.
 	if down && ((mods.Win && info.VkCode == VKL) || info.VkCode == vkSleep) {
 		if h.cb.OnLockAll != nil {
 			go h.cb.OnLockAll()
 		}
-		// Let Windows proceed with locking as well.
 		ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 		return ret
 	}
 
-	// When focus is on Windows Master, pass through normally (trigger lazy file pull on Ctrl+V).
 	if !h.remoteActive.Load() {
 		if down && info.VkCode == VKV && mods.Ctrl && h.cb.OnLocalPaste != nil {
 			go h.cb.OnLocalPaste()
@@ -323,7 +329,6 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return ret
 	}
 
-	// Focus is on Mac: translate and swallow ALL local keys (including Win and Alt+Tab).
 	h.mu.Lock()
 	act := h.translator.Translate(info.VkCode, down, mods)
 	h.mu.Unlock()
@@ -345,7 +350,6 @@ func mouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	info := (*msLLHookStruct)(unsafe.Pointer(lParam))
-	// Ignore synthetic SetCursorPos events generated by MiniKVM itself.
 	if info.Flags&llmhfInjected != 0 {
 		ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
 		return ret
@@ -359,7 +363,6 @@ func mouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return ret
 	}
 
-	// Focus is on Mac: capture relative movement, clicks, and wheel; swallow so OS cursor stays anchored.
 	switch wParam {
 	case wmMouseMove:
 		h.mu.Lock()
@@ -412,35 +415,36 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 	delay := time.Duration(h.switchDelayMs.Load()) * time.Millisecond
 
 	h.mu.Lock()
+	dx := int32(0)
+	if h.hasLastX {
+		dx = x - h.lastX
+	}
+	h.lastX = x
+	h.hasLastX = true
+
 	if now.Before(h.cooldownUntil) {
-		h.edgeStartSide = ""
+		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
 		return
 	}
 
+	// Ignore top/bottom corners (e.g. Start menu, Close X button).
+	if y <= h.vTop+cornerDeadZonePx || y >= h.vBottom-cornerDeadZonePx {
+		h.cancelEdgeTimerLocked()
+		h.mu.Unlock()
+		return
+	}
+
+	// Only trigger when actively pushing outward into the edge (never when moving away).
 	var side string
-	if x <= h.vLeft+1 {
+	if x <= h.vLeft+1 && dx <= 0 {
 		side = "left"
-	} else if x >= h.vRight-1 {
+	} else if x >= h.vRight-1 && dx >= 0 {
 		side = "right"
 	}
 
 	if side == "" {
-		h.edgeStartSide = ""
-		h.mu.Unlock()
-		return
-	}
-
-	if h.edgeStartSide != side {
-		h.edgeStartSide = side
-		h.edgeStartTime = now
-		if delay > 0 {
-			h.mu.Unlock()
-			return
-		}
-	}
-
-	if delay > 0 && now.Sub(h.edgeStartTime) < delay {
+		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
 		return
 	}
@@ -455,11 +459,37 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 			normY = 1
 		}
 	}
-	h.edgeStartSide = ""
-	h.cooldownUntil = now.Add(300 * time.Millisecond)
-	h.mu.Unlock()
 
-	go h.cb.OnEdgeHit(side, normY)
+	// Instant switching (delay == 0): trigger immediately.
+	if delay <= 0 {
+		h.cancelEdgeTimerLocked()
+		h.cooldownUntil = now.Add(300 * time.Millisecond)
+		h.mu.Unlock()
+		go h.cb.OnEdgeHit(side, normY)
+		return
+	}
+
+	// Delayed switching: start a real timer so resting at the edge triggers without extra mouse wiggle.
+	if h.edgeStartSide == side && h.edgeTimer != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.cancelEdgeTimerLocked()
+	h.edgeStartSide = side
+	capturedSide := side
+	capturedNormY := normY
+	h.edgeTimer = time.AfterFunc(delay, func() {
+		h.mu.Lock()
+		if h.remoteActive.Load() || h.edgeStartSide != capturedSide {
+			h.mu.Unlock()
+			return
+		}
+		h.cancelEdgeTimerLocked()
+		h.cooldownUntil = time.Now().Add(300 * time.Millisecond)
+		h.mu.Unlock()
+		h.cb.OnEdgeHit(capturedSide, capturedNormY)
+	})
+	h.mu.Unlock()
 }
 
 func (h *MasterHook) emitButton(btn proto.MouseButton, down bool) {

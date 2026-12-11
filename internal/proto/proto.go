@@ -176,6 +176,7 @@ type FocusSwitchEvent struct {
 	Active     bool    `json:"active"`
 	MasterEdge string  `json:"master_edge,omitempty"`
 	EntryNormY float64 `json:"entry_norm_y"`
+	ViaHotkey  bool    `json:"via_hotkey,omitempty"`
 }
 
 // ReturnEdgeEvent is sent by a Mac client when the cursor crosses back toward Master.

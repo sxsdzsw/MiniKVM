@@ -84,7 +84,7 @@ func main() {
 		tcpSrv:   tcpSrv,
 		mouseUDP: mouseUDP,
 		settings: webui.SettingsView{
-			SwitchDelayMs: 120,
+			SwitchDelayMs: 0,
 			InvertScroll:  true,
 			CtrlAsCmd:     cfg.Keyboard.CtrlAsCmd,
 		},
@@ -119,7 +119,7 @@ func main() {
 			return
 		}
 		if ep, ok := state.clientBySlot(slot); ok {
-			state.switchToClient(ep, ep.Edge, 0.5)
+			state.switchToClient(ep, ep.Edge, 0.5, true)
 		}
 	}
 
@@ -127,7 +127,7 @@ func main() {
 		OnEscapeSlot: handleSlot,
 		OnEdgeHit: func(edge string, normY float64) {
 			if ep, ok := state.clientByEdge(edge); ok {
-				state.switchToClient(ep, edge, normY)
+				state.switchToClient(ep, edge, normY, false)
 			}
 		},
 		OnLockAll: func() {
