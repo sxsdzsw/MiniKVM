@@ -12,34 +12,42 @@ import (
 )
 
 var (
-	user32Tray             = syscall.NewLazyDLL("user32.dll")
-	shell32Tray            = syscall.NewLazyDLL("shell32.dll")
-	kernel32Tray           = syscall.NewLazyDLL("kernel32.dll")
-	procRegisterClassExW   = user32Tray.NewProc("RegisterClassExW")
-	procCreateWindowExW    = user32Tray.NewProc("CreateWindowExW")
-	procDefWindowProcW     = user32Tray.NewProc("DefWindowProcW")
-	procDestroyWindow      = user32Tray.NewProc("DestroyWindow")
-	procGetMessageWTray    = user32Tray.NewProc("GetMessageW")
-	procTranslateMessage   = user32Tray.NewProc("TranslateMessage")
-	procDispatchMessageW   = user32Tray.NewProc("DispatchMessageW")
-	procPostMessageW       = user32Tray.NewProc("PostMessageW")
-	procPostQuitTray       = user32Tray.NewProc("PostQuitMessage")
-	procCreatePopupMenu    = user32Tray.NewProc("CreatePopupMenu")
-	procAppendMenuW        = user32Tray.NewProc("AppendMenuW")
-	procTrackPopupMenu     = user32Tray.NewProc("TrackPopupMenu")
-	procDestroyMenu        = user32Tray.NewProc("DestroyMenu")
-	procGetCursorPos       = user32Tray.NewProc("GetCursorPos")
-	procSetForegroundWin   = user32Tray.NewProc("SetForegroundWindow")
-	procLoadIconW          = user32Tray.NewProc("LoadIconW")
-	procShellNotifyIconW   = shell32Tray.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW   = kernel32Tray.NewProc("GetModuleHandleW")
+	user32Tray                   = syscall.NewLazyDLL("user32.dll")
+	shell32Tray                  = syscall.NewLazyDLL("shell32.dll")
+	kernel32Tray                 = syscall.NewLazyDLL("kernel32.dll")
+	wtsapi32Tray                 = syscall.NewLazyDLL("wtsapi32.dll")
+	procRegisterClassExW         = user32Tray.NewProc("RegisterClassExW")
+	procCreateWindowExW          = user32Tray.NewProc("CreateWindowExW")
+	procDefWindowProcW           = user32Tray.NewProc("DefWindowProcW")
+	procDestroyWindow            = user32Tray.NewProc("DestroyWindow")
+	procGetMessageWTray          = user32Tray.NewProc("GetMessageW")
+	procTranslateMessage         = user32Tray.NewProc("TranslateMessage")
+	procDispatchMessageW         = user32Tray.NewProc("DispatchMessageW")
+	procPostMessageW             = user32Tray.NewProc("PostMessageW")
+	procPostQuitTray             = user32Tray.NewProc("PostQuitMessage")
+	procCreatePopupMenu          = user32Tray.NewProc("CreatePopupMenu")
+	procAppendMenuW              = user32Tray.NewProc("AppendMenuW")
+	procTrackPopupMenu           = user32Tray.NewProc("TrackPopupMenu")
+	procDestroyMenu              = user32Tray.NewProc("DestroyMenu")
+	procGetCursorPos             = user32Tray.NewProc("GetCursorPos")
+	procSetForegroundWin         = user32Tray.NewProc("SetForegroundWindow")
+	procLoadIconW                = user32Tray.NewProc("LoadIconW")
+	procShellNotifyIconW         = shell32Tray.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW         = kernel32Tray.NewProc("GetModuleHandleW")
+	procWTSRegisterSessionNotif  = wtsapi32Tray.NewProc("WTSRegisterSessionNotification")
+	procWTSUnRegisterSessionNotif = wtsapi32Tray.NewProc("WTSUnRegisterSessionNotification")
 )
 
 const (
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmRButtonUp   = 0x0205
-	wmTrayCallback = 0x8000 + 1
+	wmDestroy          = 0x0002
+	wmCommand          = 0x0111
+	wmLButtonDblClk    = 0x0203
+	wmRButtonUp        = 0x0205
+	wmWTSSessionChange = 0x02B1
+	wmTrayCallback     = 0x8000 + 1
+
+	wtsSessionLock       = 0x7
+	notifyForThisSession = 0
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -54,10 +62,12 @@ const (
 	tpmRightBtn = 0x0002
 	idiApp      = 32512
 
+	cmdOpenUI   = 1000
 	cmdSlot1    = 1001
 	cmdSlot2    = 1002
 	cmdSlot3    = 1003
 	cmdSwapEdge = 1004
+	cmdLockAll  = 1005
 	cmdQuit     = 1099
 )
 
@@ -105,7 +115,7 @@ var (
 	winTrayOpts Options
 )
 
-// Run creates a native Win32 Shell_NotifyIconW tray icon with right-click quick-switch & Quit menu.
+// Run creates a native Win32 Shell_NotifyIconW tray icon and registers WTS_SESSION_LOCK notifications.
 func Run(ctx context.Context, opts Options) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -139,6 +149,11 @@ func Run(ctx context.Context, opts Options) {
 	winTrayHwnd = hwnd
 	winTrayMu.Unlock()
 
+	// Subscribe to Windows session lock events so pressing MX Keys Lock button always locks all Macs.
+	if procWTSRegisterSessionNotif.Find() == nil {
+		procWTSRegisterSessionNotif.Call(hwnd, notifyForThisSession)
+	}
+
 	hIcon, _, _ := procLoadIconW.Call(0, idiApp)
 	nid := notifyIconDataW{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
@@ -152,6 +167,9 @@ func Run(ctx context.Context, opts Options) {
 	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 
 	defer func() {
+		if procWTSUnRegisterSessionNotif.Find() == nil {
+			procWTSUnRegisterSessionNotif.Call(hwnd)
+		}
 		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 		procDestroyWindow.Call(hwnd)
 		winTrayMu.Lock()
@@ -175,7 +193,6 @@ func Run(ctx context.Context, opts Options) {
 	}
 }
 
-// SetStatus updates the Windows system tray tooltip text.
 func SetStatus(_, status string) {
 	winTrayMu.Lock()
 	hwnd := winTrayHwnd
@@ -195,9 +212,26 @@ func SetStatus(_, status string) {
 
 func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case wmWTSSessionChange:
+		if wParam == wtsSessionLock {
+			winTrayMu.Lock()
+			cb := winTrayOpts.OnSessionLock
+			winTrayMu.Unlock()
+			if cb != nil {
+				go cb()
+			}
+		}
+		return 0
 	case wmTrayCallback:
 		if lParam == wmRButtonUp {
 			showContextMenu(hwnd)
+		} else if lParam == wmLButtonDblClk {
+			winTrayMu.Lock()
+			cb := winTrayOpts.OnOpenUI
+			winTrayMu.Unlock()
+			if cb != nil {
+				go cb()
+			}
 		}
 		return 0
 	case wmCommand:
@@ -207,6 +241,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		winTrayMu.Unlock()
 
 		switch cmdID {
+		case cmdOpenUI:
+			if opts.OnOpenUI != nil {
+				go opts.OnOpenUI()
+			}
 		case cmdSlot1:
 			if opts.OnSwitchSlot != nil {
 				go opts.OnSwitchSlot(1)
@@ -222,6 +260,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case cmdSwapEdge:
 			if opts.OnSwapEdges != nil {
 				go opts.OnSwapEdges()
+			}
+		case cmdLockAll:
+			if opts.OnLockAll != nil {
+				go opts.OnLockAll()
 			}
 		case cmdQuit:
 			if opts.OnQuit != nil {
@@ -246,14 +288,22 @@ func showContextMenu(hwnd uintptr) {
 	defer procDestroyMenu.Call(menu)
 
 	winTrayMu.Lock()
-	showSlots := winTrayOpts.ShowSlots
+	opts := winTrayOpts
 	winTrayMu.Unlock()
 
-	if showSlots {
+	if opts.OnOpenUI != nil {
+		appendMenuItem(menu, cmdOpenUI, "Open Web Console (布局与设置)")
+		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	}
+	if opts.ShowSlots {
 		appendMenuItem(menu, cmdSlot1, "Windows Master (Ctrl+Alt+Shift+1)")
 		appendMenuItem(menu, cmdSlot2, "Mac 1 (Ctrl+Alt+Shift+2)")
 		appendMenuItem(menu, cmdSlot3, "Mac 2 (Ctrl+Alt+Shift+3)")
-		appendMenuItem(menu, cmdSwapEdge, "Swap Left / Right Edges")
+		appendMenuItem(menu, cmdSwapEdge, "Swap Left / Right Edges (对调左右屏)")
+		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	}
+	if opts.OnLockAll != nil {
+		appendMenuItem(menu, cmdLockAll, "Lock All Computers (三机同步锁屏)")
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	}
 	appendMenuItem(menu, cmdQuit, "Quit MiniKVM")

@@ -24,15 +24,21 @@ type registeredFile struct {
 	CreatedAt time.Time
 }
 
-// FileServer provides an isolated, rate-limited HTTP endpoint for lazy file transfers.
-// Files are only streamed when the target machine actually pastes them.
+// FileServer provides an isolated, rate-limited HTTP endpoint for lazy file transfers,
+// and optionally hosts Master's local Web Console on the same port.
 type FileServer struct {
 	listenAddr     string
 	publicHost     string
 	rateLimitBytes int64
+	extraMux       func(mux *http.ServeMux)
 
 	mu    sync.RWMutex
 	files map[string]registeredFile
+}
+
+// SetExtraRoutes registers additional HTTP routes (such as the local Web Console UI).
+func (fs *FileServer) SetExtraRoutes(fn func(mux *http.ServeMux)) {
+	fs.extraMux = fn
 }
 
 // NewFileServer creates a rate-limited HTTP file server (default 30 MB/s).
@@ -85,6 +91,9 @@ func (fs *FileServer) RegisterFiles(paths []string) ([]proto.FileMeta, error) {
 func (fs *FileServer) Serve(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/files/", fs.handleDownload)
+	if fs.extraMux != nil {
+		fs.extraMux(mux)
+	}
 
 	srv := &http.Server{
 		Addr:              fs.listenAddr,

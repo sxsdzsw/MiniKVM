@@ -30,7 +30,6 @@ type savedClientState struct {
 }
 
 func init() {
-	// macOS AppKit (NSStatusBar) must run on the initial OS main thread.
 	runtime.LockOSThread()
 }
 
@@ -122,15 +121,27 @@ func resolveClientConfig(cfgPath, masterFlag, secretFlag string, headless bool) 
 
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "optional path to config.yaml")
-	masterIP := flag.String("master", "", "Windows Master LAN IP (only required on first run)")
+	masterIP := flag.String("master", "", "Windows Master LAN IP")
 	secret := flag.String("secret", "", "optional shared LAN secret override")
 	headless := flag.Bool("headless", false, "run without macOS menu bar icon")
 	flag.Parse()
 
-	// Also allow passing master IP directly as positional arg: ./minikvm-client 192.168.1.100
 	ipArg := *masterIP
 	if ipArg == "" && flag.NArg() > 0 {
 		ipArg = flag.Arg(0)
+	}
+
+	// Verify macOS Accessibility permission up front and trigger system prompt if missing.
+	if runtime.GOOS == "darwin" {
+		if !input.CheckAccessibility(true) {
+			log.Println("=======================================================")
+			log.Println("  [重要] macOS 尚未授予「辅助功能」权限，鼠标键盘将被系统拦截！")
+			log.Println("  请前往：系统设置 -> 隐私与安全性 -> 辅助功能")
+			log.Println("  勾选你的终端（Terminal）或 minikvm-client，然后重启本程序。")
+			log.Println("=======================================================")
+		} else {
+			log.Println("[client] macOS 辅助功能权限检查通过 ✓")
+		}
 	}
 
 	cfg := resolveClientConfig(*cfgPath, ipArg, *secret, *headless)
@@ -154,6 +165,11 @@ func main() {
 		cfg.Network.HTTPPort,
 		cfg.Network.HeartbeatSec,
 	)
+
+	// Seamless edge return: when Mac cursor crosses back toward Windows, notify Master.
+	injector.SetOnReturnEdge(func(normY float64) {
+		_ = tcpClient.SendJSON(proto.PacketReturnEdge, proto.ReturnEdgeEvent{NormY: normY})
+	})
 
 	fileSrv := netchan.NewFileServer(httpListen, publicHTTPHost, cfg.Network.FileRateLimitMBps)
 	clipMgr := clip.NewManager(
@@ -223,13 +239,19 @@ func main() {
 			case proto.PacketFocusSwitch:
 				var ev proto.FocusSwitchEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
-					log.Printf("[client] focus active=%v edge=%q", ev.Active, ev.Edge)
+					log.Printf("[client] focus active=%v edge=%q normY=%.2f", ev.Active, ev.MasterEdge, ev.EntryNormY)
 					if ev.Active {
+						injector.OnFocusEnter(ev.MasterEdge, ev.EntryNormY)
 						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s -> %s) — Active", cfg.Device.ID, cfg.Master.Host))
 					} else {
+						injector.OnFocusLeave()
 						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s -> %s) — Standby", cfg.Device.ID, cfg.Master.Host))
 					}
 				}
+			case proto.PacketLockScreen:
+				log.Println("[client] 收到主控端同步锁屏指令，立即锁屏")
+				injector.OnFocusLeave()
+				injector.LockScreen()
 			case proto.PacketClipSync:
 				var ev proto.ClipSyncEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
