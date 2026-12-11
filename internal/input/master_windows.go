@@ -210,7 +210,7 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		h.mu.Lock()
 		h.cancelEdgeTimerLocked()
 		h.hasLastX = false
-		h.cooldownUntil = time.Now().Add(400 * time.Millisecond)
+		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 		h.mu.Unlock()
 	}
 }
@@ -234,7 +234,7 @@ func (h *MasterHook) WarpToEdge(edge string, normY float64) {
 	y := h.vTop + int32(normY*float64(h.vHeight-1))
 	h.lastX = x
 	h.hasLastX = true
-	h.cooldownUntil = time.Now().Add(400 * time.Millisecond)
+	h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 	h.cancelEdgeTimerLocked()
 	h.mu.Unlock()
 
@@ -419,7 +419,15 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 	if h.hasLastX {
 		dx = x - h.lastX
 	}
-	h.lastX = x
+	// Clamp lastX to virtual screen bounds because WH_MOUSE_LL reports unclamped proposed X
+	// (e.g. x=-30 on fast flick, then x=-5 on next tick, which must still count as pushing left).
+	clampedX := x
+	if clampedX < h.vLeft {
+		clampedX = h.vLeft
+	} else if clampedX > h.vRight {
+		clampedX = h.vRight
+	}
+	h.lastX = clampedX
 	h.hasLastX = true
 
 	if now.Before(h.cooldownUntil) {
@@ -435,11 +443,12 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 		return
 	}
 
-	// Only trigger when actively pushing outward into the edge (never when moving away).
+	// Trigger if pushing past the screen edge (unclamped x < vLeft or x > vRight)
+	// OR touching the edge while moving outward/holding.
 	var side string
-	if x <= h.vLeft+1 && dx <= 0 {
+	if x < h.vLeft || (x <= h.vLeft+1 && dx <= 0) {
 		side = "left"
-	} else if x >= h.vRight-1 && dx >= 0 {
+	} else if x > h.vRight || (x >= h.vRight-1 && dx >= 0) {
 		side = "right"
 	}
 

@@ -223,7 +223,7 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	default:
 		c.returnEdge = 0
 	}
-	c.returnBlockedUntil = time.Now().Add(400 * time.Millisecond)
+	c.returnBlockedUntil = time.Now().Add(200 * time.Millisecond)
 	c.mu.Unlock()
 
 	if !viaHotkey {
