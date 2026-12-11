@@ -140,6 +140,9 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 				var ev proto.FocusSwitchEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
 					if ev.Active {
+						if runtime.GOOS == "darwin" && !input.CheckAccessibility(false) {
+							a.addLog("⚠️ macOS 辅助功能权限未生效：更新应用后请在「系统设置 -> 隐私与安全性 -> 辅助功能」中重新勾选 MiniKVM，否则鼠标无法在 Mac 端移动")
+						}
 						injector.OnFocusEnter(ev.MasterEdge, ev.EntryNormY, ev.ViaHotkey)
 						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s -> %s) — 控制中", compName, masterIP))
 					} else {

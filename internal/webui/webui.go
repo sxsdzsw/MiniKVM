@@ -248,6 +248,7 @@ const indexHTML = `<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>MiniKVM</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='1' x2='1' y2='0'%3E%3Cstop offset='0%25' stop-color='%2308245c'/%3E%3Cstop offset='55%25' stop-color='%230077b6'/%3E%3Cstop offset='100%25' stop-color='%230dd9ff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='14' fill='url(%23g)'/%3E%3Crect x='9' y='21' width='20' height='16' rx='2.5' fill='%23fff' fill-opacity='.25' stroke='%23fff' stroke-width='2'/%3E%3Crect x='35' y='21' width='20' height='16' rx='2.5' fill='%23fff' fill-opacity='.25' stroke='%23fff' stroke-width='2'/%3E%3Cpath d='M16 42h6M42 42h6' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3Cpath d='M21 30 Q32 23 42 28' fill='none' stroke='%23b8f7ff' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpolygon points='41,25 41,37 44.5,34 47,38 49,37 46.5,33 50.5,33' fill='%23fff'/%3E%3C/svg%3E" />
 <style>
   :root {
     --win-bg: #ececec;

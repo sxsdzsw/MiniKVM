@@ -32,6 +32,7 @@ var (
 	procGetCursorPos             = user32Tray.NewProc("GetCursorPos")
 	procSetForegroundWin         = user32Tray.NewProc("SetForegroundWindow")
 	procLoadIconW                = user32Tray.NewProc("LoadIconW")
+	procLoadImageW               = user32Tray.NewProc("LoadImageW")
 	procShellNotifyIconW         = shell32Tray.NewProc("Shell_NotifyIconW")
 	procGetModuleHandleW         = kernel32Tray.NewProc("GetModuleHandleW")
 	procWTSRegisterSessionNotif  = wtsapi32Tray.NewProc("WTSRegisterSessionNotification")
@@ -59,8 +60,10 @@ const (
 
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
-	tpmRightBtn = 0x0002
-	idiApp      = 32512
+	tpmRightBtn    = 0x0002
+	idiApp         = 32512
+	imageIcon      = 1
+	lrDefaultColor = 0x0000
 
 	cmdOpenUI   = 1000
 	cmdSlot1    = 1001
@@ -154,7 +157,14 @@ func Run(ctx context.Context, opts Options) {
 		procWTSRegisterSessionNotif.Call(hwnd, notifyForThisSession)
 	}
 
-	hIcon, _, _ := procLoadIconW.Call(0, idiApp)
+	// Load embedded custom MiniKVM icon (resource ID 1) for crisp taskbar/tray display.
+	hIcon, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, 16, 16, lrDefaultColor)
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIconW.Call(hInst, 1)
+	}
+	if hIcon == 0 {
+		hIcon, _, _ = procLoadIconW.Call(0, idiApp)
+	}
 	nid := notifyIconDataW{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		HWnd:             hwnd,
