@@ -42,6 +42,20 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 		a.cfg.Network.HTTPPort,
 		a.cfg.Network.HeartbeatSec,
 	)
+	tcpClient.OnConnected = func(addr string) {
+		a.mu.Lock()
+		a.statusText = fmt.Sprintf("MiniKVM 已连接到服务器 %s", addr)
+		a.mu.Unlock()
+		a.addLog("已成功连接到服务器 %s ✓", addr)
+	}
+	tcpClient.OnError = func(err error) {
+		a.mu.Lock()
+		if a.running {
+			a.statusText = fmt.Sprintf("连接 %s 失败，正在自动重试...", masterTCP)
+		}
+		a.mu.Unlock()
+		a.addLog("连接服务器 %s 失败: %v（2秒后重试）", masterTCP, err)
+	}
 
 	injector.SetOnReturnEdge(func(normY float64) {
 		_ = tcpClient.SendJSON(proto.PacketReturnEdge, proto.ReturnEdgeEvent{NormY: normY})

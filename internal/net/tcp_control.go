@@ -206,6 +206,8 @@ type ControlClient struct {
 	udpPort      int
 	httpPort     int
 	heartbeatSec int
+	OnConnected  func(addr string)
+	OnError      func(err error)
 
 	mu   sync.RWMutex
 	peer *ControlPeer
@@ -248,6 +250,9 @@ func (c *ControlClient) Run(ctx context.Context, onFrame FrameHandler) {
 		}
 		if err := c.connectAndServe(ctx, onFrame); err != nil && ctx.Err() == nil {
 			log.Printf("[tcp] connection to master %s ended: %v (retrying in 2s)", c.masterAddr, err)
+			if c.OnError != nil {
+				c.OnError(err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -303,6 +308,9 @@ func (c *ControlClient) connectAndServe(ctx context.Context, onFrame FrameHandle
 	}()
 
 	log.Printf("[tcp] connected to master %s", c.masterAddr)
+	if c.OnConnected != nil {
+		c.OnConnected(c.masterAddr)
+	}
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	defer hbCancel()
