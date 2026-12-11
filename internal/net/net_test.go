@@ -1,0 +1,81 @@
+package netchan
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestMouseCoalescerUDP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Pick an ephemeral UDP port
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	pc.Close()
+
+	got := make(chan [2]int16, 4)
+	recv := NewMouseReceiver(addr)
+	go func() {
+		_ = recv.Serve(ctx, func(dx, dy int16) {
+			got <- [2]int16{dx, dy}
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	c, err := NewMouseCoalescer(5 * time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpAddr, _ := net.ResolveUDPAddr("udp4", addr)
+	c.SetTarget(udpAddr)
+	go c.Run(ctx)
+
+	c.AddDelta(3, -2)
+	c.AddDelta(7, 5)
+
+	select {
+	case d := <-got:
+		if d[0] != 10 || d[1] != 3 {
+			t.Fatalf("expected coalesced delta (10,3), got (%d,%d)", d[0], d[1])
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for coalesced UDP mouse packet")
+	}
+}
+
+func TestRateLimitedFileServer(t *testing.T) {
+	tmp := t.TempDir()
+	srcFile := filepath.Join(tmp, "sample.txt")
+	content := []byte("hello MiniKVM lazy file transfer")
+	if err := os.WriteFile(srcFile, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := NewFileServer("127.0.0.1:0", "127.0.0.1:24899", 30)
+	metas, err := fs.RegisterFiles([]string{srcFile})
+	if err != nil || len(metas) != 1 {
+		t.Fatalf("RegisterFiles failed: %v, len=%d", err, len(metas))
+	}
+	if metas[0].Name != "sample.txt" || metas[0].Size != int64(len(content)) {
+		t.Fatalf("unexpected file meta: %+v", metas[0])
+	}
+
+	// Verify rateLimitedReader preserves exact payload bytes
+	var out bytes.Buffer
+	rl := newRateLimitedReader(bytes.NewReader(content), 30*1024*1024)
+	if _, err := out.ReadFrom(rl); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), content) {
+		t.Fatalf("payload mismatch")
+	}
+}

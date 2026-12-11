@@ -1,0 +1,308 @@
+package netchan
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"sync"
+	"time"
+
+	"minikvm/internal/proto"
+)
+
+// ControlPeer wraps a TCP connection with TCP_NODELAY enabled and serialized writes.
+type ControlPeer struct {
+	DeviceID string
+	RemoteIP string
+	HTTPPort int
+
+	conn net.Conn
+	wmu  sync.Mutex
+}
+
+func newControlPeer(conn net.Conn, deviceID string, httpPort int) *ControlPeer {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+	}
+	remoteIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	return &ControlPeer{
+		DeviceID: deviceID,
+		RemoteIP: remoteIP,
+		HTTPPort: httpPort,
+		conn:     conn,
+	}
+}
+
+func (p *ControlPeer) SendJSON(ptype proto.PacketType, v any) error {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	_ = p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return proto.WriteJSONFrame(p.conn, ptype, v)
+}
+
+func (p *ControlPeer) Close() error {
+	return p.conn.Close()
+}
+
+// FrameHandler handles incoming TCP control-plane frames from a peer.
+type FrameHandler func(peer *ControlPeer, ptype proto.PacketType, payload []byte)
+
+// ControlServer runs on the Windows Master to accept authenticated macOS Clients.
+type ControlServer struct {
+	addr   string
+	secret string
+
+	mu    sync.RWMutex
+	peers map[string]*ControlPeer
+}
+
+func NewControlServer(listenAddr, sharedSecret string) *ControlServer {
+	return &ControlServer{
+		addr:   listenAddr,
+		secret: sharedSecret,
+		peers:  make(map[string]*ControlPeer),
+	}
+}
+
+func (s *ControlServer) Peer(deviceID string) (*ControlPeer, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.peers[deviceID]
+	return p, ok
+}
+
+func (s *ControlServer) BroadcastJSON(excludeDeviceID string, ptype proto.PacketType, v any) {
+	s.mu.RLock()
+	targets := make([]*ControlPeer, 0, len(s.peers))
+	for id, p := range s.peers {
+		if id != excludeDeviceID {
+			targets = append(targets, p)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, p := range targets {
+		if err := p.SendJSON(ptype, v); err != nil {
+			log.Printf("[tcp] broadcast to %s failed: %v", p.DeviceID, err)
+		}
+	}
+}
+
+func (s *ControlServer) Serve(ctx context.Context, onFrame FrameHandler) error {
+	ln, err := net.Listen("tcp4", s.addr)
+	if err != nil {
+		return fmt.Errorf("listen tcp %q: %w", s.addr, err)
+	}
+	defer ln.Close()
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		go s.handleConn(ctx, conn, onFrame)
+	}
+}
+
+func (s *ControlServer) handleConn(ctx context.Context, conn net.Conn, onFrame FrameHandler) {
+	defer conn.Close()
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	ptype, payload, err := proto.ReadFrame(conn)
+	if err != nil || ptype != proto.PacketAuth {
+		return
+	}
+	var auth proto.AuthMessage
+	if err := json.Unmarshal(payload, &auth); err != nil {
+		return
+	}
+	if auth.Secret != s.secret || auth.DeviceID == "" {
+		_ = proto.WriteJSONFrame(conn, proto.PacketAuthAck, proto.AuthAckMessage{
+			OK:      false,
+			Message: "authentication failed",
+		})
+		return
+	}
+	if err := proto.WriteJSONFrame(conn, proto.PacketAuthAck, proto.AuthAckMessage{OK: true}); err != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	peer := newControlPeer(conn, auth.DeviceID, auth.HTTPPort)
+	s.mu.Lock()
+	if old, ok := s.peers[peer.DeviceID]; ok {
+		_ = old.Close()
+	}
+	s.peers[peer.DeviceID] = peer
+	s.mu.Unlock()
+
+	log.Printf("[tcp] client %q connected from %s", peer.DeviceID, conn.RemoteAddr())
+
+	defer func() {
+		s.mu.Lock()
+		if cur, ok := s.peers[peer.DeviceID]; ok && cur == peer {
+			delete(s.peers, peer.DeviceID)
+		}
+		s.mu.Unlock()
+		log.Printf("[tcp] client %q disconnected", peer.DeviceID)
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		ptype, payload, err := proto.ReadFrame(conn)
+		if err != nil {
+			return
+		}
+		if ptype == proto.PacketHeartbeat {
+			continue
+		}
+		if onFrame != nil {
+			onFrame(peer, ptype, payload)
+		}
+	}
+}
+
+// ControlClient runs on each macOS Client and maintains an auto-reconnecting TCP_NODELAY link to Master.
+type ControlClient struct {
+	masterAddr   string
+	deviceID     string
+	sharedSecret string
+	httpPort     int
+	heartbeatSec int
+
+	mu   sync.RWMutex
+	peer *ControlPeer
+}
+
+func NewControlClient(masterAddr, deviceID, sharedSecret string, httpPort, heartbeatSec int) *ControlClient {
+	if heartbeatSec <= 0 {
+		heartbeatSec = 3
+	}
+	return &ControlClient{
+		masterAddr:   masterAddr,
+		deviceID:     deviceID,
+		sharedSecret: sharedSecret,
+		httpPort:     httpPort,
+		heartbeatSec: heartbeatSec,
+	}
+}
+
+func (c *ControlClient) SendJSON(ptype proto.PacketType, v any) error {
+	c.mu.RLock()
+	p := c.peer
+	c.mu.RUnlock()
+	if p == nil {
+		return errors.New("not connected to master")
+	}
+	return p.SendJSON(ptype, v)
+}
+
+func (c *ControlClient) Run(ctx context.Context, onFrame FrameHandler) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := c.connectAndServe(ctx, onFrame); err != nil && ctx.Err() == nil {
+			log.Printf("[tcp] connection to master %s ended: %v (retrying in 2s)", c.masterAddr, err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (c *ControlClient) connectAndServe(ctx context.Context, onFrame FrameHandler) error {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp4", c.masterAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	peer := newControlPeer(conn, "master", 0)
+	if err := peer.SendJSON(proto.PacketAuth, proto.AuthMessage{
+		DeviceID: c.deviceID,
+		Role:     "client",
+		Secret:   c.sharedSecret,
+		HTTPPort: c.httpPort,
+	}); err != nil {
+		return fmt.Errorf("send auth: %w", err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	ptype, payload, err := proto.ReadFrame(conn)
+	if err != nil {
+		return fmt.Errorf("read auth ack: %w", err)
+	}
+	if ptype != proto.PacketAuthAck {
+		return fmt.Errorf("unexpected auth ack type: %d", ptype)
+	}
+	var ack proto.AuthAckMessage
+	if err := json.Unmarshal(payload, &ack); err != nil || !ack.OK {
+		return fmt.Errorf("auth rejected: %s", ack.Message)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	c.mu.Lock()
+	c.peer = peer
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.peer == peer {
+			c.peer = nil
+		}
+		c.mu.Unlock()
+	}()
+
+	log.Printf("[tcp] connected to master %s", c.masterAddr)
+
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer hbCancel()
+	go func() {
+		ticker := time.NewTicker(time.Duration(c.heartbeatSec) * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if err := peer.SendJSON(proto.PacketHeartbeat, struct{}{}); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		ptype, payload, err := proto.ReadFrame(conn)
+		if err != nil {
+			return err
+		}
+		if ptype == proto.PacketHeartbeat {
+			continue
+		}
+		if onFrame != nil {
+			onFrame(peer, ptype, payload)
+		}
+	}
+}

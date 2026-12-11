@@ -1,0 +1,19 @@
+# Binaries
+/bin/
+*.exe
+*.out
+minikvm-master
+minikvm-client
+
+# Local config (contains LAN IPs and shared secrets)
+config.yaml
+
+# Build & test caches
+*.test
+coverage.out
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

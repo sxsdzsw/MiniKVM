@@ -1,0 +1,71 @@
+# MiniKVM 配置文件示例
+# 复制为 config.yaml 并按你的局域网环境修改 IP 与屏幕布局
+
+device:
+  # 本机唯一标识：master / mac1 / mac2
+  id: "master"
+  # 角色：master（Windows 11 主控端）或 client（macOS 被控端）
+  role: "master"
+  # 共享鉴权密钥（Master 与所有 Client 保持一致）
+  shared_secret: "change-me-to-a-strong-lan-secret"
+
+network:
+  # TCP 控制与按键通道端口（开启 TCP_NODELAY）
+  tcp_port: 24800
+  # UDP 鼠标高频相对位移通道端口（丢包不重传）
+  udp_port: 24801
+  # 独立 HTTP 按需文件传输服务端口
+  http_port: 24802
+  # 鼠标移动合并采样周期（毫秒），默认 5ms（200Hz）
+  mouse_coalesce_ms: 5
+  # 文件传输限速（MB/s），防止占满 Wi-Fi 导致鼠标掉帧
+  file_rate_limit_mbps: 30
+  # 心跳间隔（秒）
+  heartbeat_sec: 3
+
+keyboard:
+  # 罗技 MX Keys Win -> Mac 映射：
+  # 默认 Left Alt -> Command, Left Win -> Option, Ctrl -> Control
+  # 若习惯用 Ctrl 代替 Command，可将此项设为 true
+  ctrl_as_cmd: false
+
+clipboard:
+  enabled: true
+  # 文本与图片自动同步上限（MB）
+  max_inline_mb: 10
+  # 剪贴板轮询间隔（毫秒）
+  poll_interval_ms: 250
+  # 按需拉取文件的本地缓存目录（留空则使用系统临时目录）
+  download_dir: ""
+
+# Master 端拓扑配置（屏幕边缘触发与目标 Mac 地址）
+# 逃生舱热键（固定最高优先级，永不转发）：
+#   Ctrl + Alt + Shift + 1 -> 强制切回 Windows (master)
+#   Ctrl + Alt + Shift + 2 -> 强制切至 Mac 1 (slot 2)
+#   Ctrl + Alt + Shift + 3 -> 强制切至 Mac 2 (slot 3)
+clients:
+  - id: "mac1"
+    name: "Mac 1"
+    slot: 2
+    host: "192.168.1.101"
+    tcp_port: 24800
+    udp_port: 24801
+    http_port: 24802
+    # 鼠标触碰 Master 的哪条边切换到该 Mac：left / right / none
+    edge: "left"
+
+  - id: "mac2"
+    name: "Mac 2"
+    slot: 3
+    host: "192.168.1.102"
+    tcp_port: 24800
+    udp_port: 24801
+    http_port: 24802
+    edge: "right"
+
+# Client 端（macOS）配置
+master:
+  host: "192.168.1.100"
+  tcp_port: 24800
+  udp_port: 24801
+  http_port: 24802
