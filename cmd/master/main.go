@@ -146,7 +146,7 @@ func main() {
 		},
 		OnMouseButton: func(ev proto.MouseButtonEvent) {
 			if peer, ok := state.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketMouseButton, ev)
+				_ = peer.SendJSONAsync(proto.PacketMouseButton, ev)
 			}
 		},
 		OnMouseWheel: func(ev proto.MouseWheelEvent) {
@@ -158,17 +158,17 @@ func main() {
 				ev.DX = -ev.DX
 			}
 			if peer, ok := state.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketMouseWheel, ev)
+				_ = peer.SendJSONAsync(proto.PacketMouseWheel, ev)
 			}
 		},
 		OnKey: func(ev proto.KeyEvent) {
 			if peer, ok := state.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketKeyEvent, ev)
+				_ = peer.SendJSONAsync(proto.PacketKeyEvent, ev)
 			}
 		},
 		OnMediaKey: func(ev proto.MediaKeyEvent) {
 			if peer, ok := state.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketMediaKey, ev)
+				_ = peer.SendJSONAsync(proto.PacketMediaKey, ev)
 			}
 		},
 	})

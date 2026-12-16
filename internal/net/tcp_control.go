@@ -14,6 +14,11 @@ import (
 	"minikvm/internal/proto"
 )
 
+type queuedFrame struct {
+	ptype   proto.PacketType
+	payload []byte
+}
+
 // ControlPeer wraps a TCP connection with TCP_NODELAY enabled and serialized writes.
 type ControlPeer struct {
 	DeviceID string
@@ -22,8 +27,11 @@ type ControlPeer struct {
 	UDPPort  int
 	HTTPPort int
 
-	conn net.Conn
-	wmu  sync.Mutex
+	conn    net.Conn
+	wmu     sync.Mutex
+	asyncCh chan queuedFrame
+	done    chan struct{}
+	closeMu sync.Once
 }
 
 func newControlPeer(conn net.Conn, deviceID string, udpPort, httpPort int) *ControlPeer {
@@ -39,12 +47,33 @@ func newControlPeer(conn net.Conn, deviceID string, udpPort, httpPort int) *Cont
 	if httpPort <= 0 {
 		httpPort = 24802
 	}
-	return &ControlPeer{
+	p := &ControlPeer{
 		DeviceID: deviceID,
 		RemoteIP: remoteIP,
 		UDPPort:  udpPort,
 		HTTPPort: httpPort,
 		conn:     conn,
+		asyncCh:  make(chan queuedFrame, 256),
+		done:     make(chan struct{}),
+	}
+	go p.asyncWriteLoop()
+	return p
+}
+
+func (p *ControlPeer) asyncWriteLoop() {
+	for {
+		select {
+		case <-p.done:
+			return
+		case f := <-p.asyncCh:
+			p.wmu.Lock()
+			_ = p.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			err := proto.WriteFrame(p.conn, f.ptype, f.payload)
+			p.wmu.Unlock()
+			if err != nil {
+				return
+			}
+		}
 	}
 }
 
@@ -55,8 +84,30 @@ func (p *ControlPeer) SendJSON(ptype proto.PacketType, v any) error {
 	return proto.WriteJSONFrame(p.conn, ptype, v)
 }
 
+// SendJSONAsync enqueues a control frame for ordered non-blocking transmission
+// so low-level OS input hooks never stall on TCP writes or clipboard broadcasts.
+func (p *ControlPeer) SendJSONAsync(ptype proto.PacketType, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-p.done:
+		return errors.New("peer closed")
+	case p.asyncCh <- queuedFrame{ptype: ptype, payload: b}:
+		return nil
+	default:
+		return errors.New("peer async send queue full")
+	}
+}
+
 func (p *ControlPeer) Close() error {
-	return p.conn.Close()
+	var err error
+	p.closeMu.Do(func() {
+		close(p.done)
+		err = p.conn.Close()
+	})
+	return err
 }
 
 // FrameHandler handles incoming TCP control-plane frames from a peer.
@@ -154,6 +205,7 @@ func (s *ControlServer) handleConn(ctx context.Context, conn net.Conn, onFrame F
 	_ = conn.SetReadDeadline(time.Time{})
 
 	peer := newControlPeer(conn, auth.DeviceID, auth.UDPPort, auth.HTTPPort)
+	defer peer.Close()
 	peer.Platform = auth.Platform
 	s.mu.Lock()
 	if old, ok := s.peers[peer.DeviceID]; ok {
@@ -243,6 +295,16 @@ func (c *ControlClient) SendJSON(ptype proto.PacketType, v any) error {
 	return p.SendJSON(ptype, v)
 }
 
+func (c *ControlClient) SendJSONAsync(ptype proto.PacketType, v any) error {
+	c.mu.RLock()
+	p := c.peer
+	c.mu.RUnlock()
+	if p == nil {
+		return errors.New("not connected to master")
+	}
+	return p.SendJSONAsync(ptype, v)
+}
+
 func (c *ControlClient) Run(ctx context.Context, onFrame FrameHandler) {
 	for {
 		if ctx.Err() != nil {
@@ -271,6 +333,7 @@ func (c *ControlClient) connectAndServe(ctx context.Context, onFrame FrameHandle
 	defer conn.Close()
 
 	peer := newControlPeer(conn, "master", 24801, 24802)
+	defer peer.Close()
 	if err := peer.SendJSON(proto.PacketAuth, proto.AuthMessage{
 		DeviceID: c.deviceID,
 		Role:     "client",

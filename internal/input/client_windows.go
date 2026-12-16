@@ -67,16 +67,34 @@ type winKeybdInput struct {
 	_    [16]byte
 }
 
+const (
+	// 连续移动期间直接信任本地虚拟坐标；仅在静默超过该时间后重新同步一次系统坐标。
+	winCursorResyncIdleDuration = 200 * time.Millisecond
+)
+
 type ClientInjector struct {
 	mu                 sync.Mutex
 	focused            bool
 	activeButton       int
 	returnEdge         int // 0=none, 1=left returns to Master, 2=right returns to Master
 	returnBlockedUntil time.Time
-	savedX             int32
-	savedY             int32
-	hasSavedPos        bool
-	onReturnEdge       func(normY float64)
+
+	// 本地维护虚拟光标坐标与缓存屏幕边界，避免高频移动时每次 GetCursorPos / GetSystemMetrics
+	curX       int32
+	curY       int32
+	hasCurPos  bool
+	lastMoveAt time.Time
+	vLeft      int32
+	vTop       int32
+	vRight     int32
+	vBottom    int32
+	vHeight    int32
+	hasBounds  bool
+
+	savedX       int32
+	savedY       int32
+	hasSavedPos  bool
+	onReturnEdge func(normY float64)
 }
 
 func NewClientInjector() *ClientInjector {
@@ -107,8 +125,12 @@ func winVirtualBounds() (vLeft, vTop, vRight, vBottom, vHeight int32) {
 }
 
 func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotkey bool) {
+	vLeft, vTop, vRight, vBottom, vHeight := winVirtualBounds()
+
 	c.mu.Lock()
 	c.focused = true
+	c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight = vLeft, vTop, vRight, vBottom, vHeight
+	c.hasBounds = true
 	switch masterEdge {
 	case "left":
 		c.returnEdge = 2
@@ -122,8 +144,9 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	sx, sy := c.savedX, c.savedY
 	c.mu.Unlock()
 
-	vLeft, vTop, vRight, vBottom, vHeight := winVirtualBounds()
-	if !viaHotkey {
+	var targetX, targetY int32
+	var needWarp bool
+	if !viaHotkey && (masterEdge == "left" || masterEdge == "right") {
 		if normY < 0 {
 			normY = 0
 		}
@@ -138,51 +161,112 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 			y = vBottom - 12
 		}
 		if masterEdge == "left" {
-			procSetCursorPos.Call(uintptr(vRight-40), uintptr(y))
-		} else if masterEdge == "right" {
-			procSetCursorPos.Call(uintptr(vLeft+40), uintptr(y))
+			targetX, targetY = vRight-40, y
+		} else {
+			targetX, targetY = vLeft+40, y
 		}
-	} else if hasSaved {
-		procSetCursorPos.Call(uintptr(sx), uintptr(sy))
+		needWarp = true
+	} else if viaHotkey && hasSaved {
+		targetX, targetY = sx, sy
+		needWarp = true
+	} else {
+		var cur point
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+		targetX, targetY = cur.X, cur.Y
 	}
+
+	if needWarp {
+		procSetCursorPos.Call(uintptr(targetX), uintptr(targetY))
+	}
+
+	c.mu.Lock()
+	c.curX = targetX
+	c.curY = targetY
+	c.hasCurPos = true
+	c.lastMoveAt = time.Now()
+	c.mu.Unlock()
 }
 
 func (c *ClientInjector) OnFocusLeave() {
-	var cur point
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
 	c.mu.Lock()
-	if c.focused {
-		c.savedX = cur.X
-		c.savedY = cur.Y
+	wasFocused := c.focused
+	hasPos := c.hasCurPos
+	cx, cy := c.curX, c.curY
+	hasBounds := c.hasBounds
+	vRight, vBottom := c.vRight, c.vBottom
+	if wasFocused && hasPos {
+		c.savedX = cx
+		c.savedY = cy
 		c.hasSavedPos = true
 	}
 	c.focused = false
 	c.activeButton = 0
 	c.returnEdge = 0
+	c.hasCurPos = false
 	c.mu.Unlock()
 
-	_, _, vRight, vBottom, _ := winVirtualBounds()
+	if wasFocused && !hasPos {
+		var cur point
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+		c.mu.Lock()
+		c.savedX = cur.X
+		c.savedY = cur.Y
+		c.hasSavedPos = true
+		c.mu.Unlock()
+	}
+
+	if !hasBounds {
+		_, _, vRight, vBottom, _ = winVirtualBounds()
+	}
 	procSetCursorPos.Call(uintptr(vRight), uintptr(vBottom))
 }
 
 func (c *ClientInjector) MoveRelative(dx, dy int16) {
+	now := time.Now()
+
 	c.mu.Lock()
 	if !c.focused {
 		c.mu.Unlock()
 		return
 	}
-	btn := c.activeButton
-	retEdge := c.returnEdge
-	allowRet := retEdge != 0 && time.Now().After(c.returnBlockedUntil)
-	cb := c.onReturnEdge
+	needBounds := !c.hasBounds
+	needSyncPos := !c.hasCurPos || (!c.lastMoveAt.IsZero() && now.Sub(c.lastMoveAt) > winCursorResyncIdleDuration)
 	c.mu.Unlock()
 
-	var cur point
-	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
-	vLeft, vTop, vRight, vBottom, vHeight := winVirtualBounds()
+	if needBounds {
+		vLeft, vTop, vRight, vBottom, vHeight := winVirtualBounds()
+		c.mu.Lock()
+		c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight = vLeft, vTop, vRight, vBottom, vHeight
+		c.hasBounds = true
+		c.mu.Unlock()
+	}
+	if needSyncPos {
+		var cur point
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+		c.mu.Lock()
+		if !c.focused {
+			c.mu.Unlock()
+			return
+		}
+		c.curX = cur.X
+		c.curY = cur.Y
+		c.hasCurPos = true
+		c.mu.Unlock()
+	}
 
-	nx := cur.X + int32(dx)
-	ny := cur.Y + int32(dy)
+	c.mu.Lock()
+	if !c.focused {
+		c.mu.Unlock()
+		return
+	}
+	vLeft, vTop, vRight, vBottom, vHeight := c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight
+	btn := c.activeButton
+	retEdge := c.returnEdge
+	allowRet := retEdge != 0 && now.After(c.returnBlockedUntil)
+	cb := c.onReturnEdge
+
+	nx := c.curX + int32(dx)
+	ny := c.curY + int32(dy)
 	if ny < vTop {
 		ny = vTop
 	}
@@ -198,9 +282,9 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 
 	if allowRet && !inCorner && btn == 0 {
 		if (retEdge == 2 && nx >= vRight && dx > 0) || (retEdge == 1 && nx <= vLeft && dx < 0) {
-			c.mu.Lock()
 			c.focused = false
 			c.returnEdge = 0
+			c.hasCurPos = false
 			c.mu.Unlock()
 			procSetCursorPos.Call(uintptr(vRight), uintptr(vBottom))
 			if cb != nil {
@@ -216,6 +300,11 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 	if nx > vRight {
 		nx = vRight
 	}
+	c.curX = nx
+	c.curY = ny
+	c.lastMoveAt = now
+	c.mu.Unlock()
+
 	procSetCursorPos.Call(uintptr(nx), uintptr(ny))
 }
 

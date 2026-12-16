@@ -31,7 +31,7 @@ func TestMouseCoalescerUDP(t *testing.T) {
 	}()
 	time.Sleep(20 * time.Millisecond)
 
-	c, err := NewMouseCoalescer(5 * time.Millisecond)
+	c, err := NewMouseCoalescer(20 * time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,13 +39,24 @@ func TestMouseCoalescerUDP(t *testing.T) {
 	c.SetTarget(udpAddr)
 	go c.Run(ctx)
 
+	// 1. 首包零等待立即发送
 	c.AddDelta(3, -2)
-	c.AddDelta(7, 5)
-
 	select {
 	case d := <-got:
-		if d[0] != 10 || d[1] != 3 {
-			t.Fatalf("expected coalesced delta (10,3), got (%d,%d)", d[0], d[1])
+		if d[0] != 3 || d[1] != -2 {
+			t.Fatalf("expected immediate first delta (3,-2), got (%d,%d)", d[0], d[1])
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("timed out waiting for immediate first UDP mouse packet")
+	}
+
+	// 2. 节流窗口内的连续移动自动合并为一个 UDP 包
+	c.AddDelta(4, 1)
+	c.AddDelta(3, 4)
+	select {
+	case d := <-got:
+		if d[0] != 7 || d[1] != 5 {
+			t.Fatalf("expected coalesced burst delta (7,5), got (%d,%d)", d[0], d[1])
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timed out waiting for coalesced UDP mouse packet")

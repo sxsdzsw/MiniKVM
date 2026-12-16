@@ -52,3 +52,74 @@ void mk_lock_screen_now(void) {
         CFRelease(up);
     }
 }
+
+// 检查点击坐标 (x, y) 最顶层命中的可见窗口：
+// 若命中系统浮层/菜单栏/Dock (layer > 0) 则不干预；
+// 若命中后台普通应用窗口 (layer == 0) 且非当前活跃应用，则立即激活该应用，解决 macOS 合成左键点击后台窗口不置顶的问题。
+void mk_activate_window_at(double x, double y) {
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (list == NULL) {
+            return;
+        }
+        CGPoint pt = CGPointMake(x, y);
+        pid_t frontPid = 0;
+        NSRunningApplication *frontApp = [NSWorkspace sharedWorkspace].frontmostApplication;
+        if (frontApp != nil) {
+            frontPid = frontApp.processIdentifier;
+        }
+
+        CFIndex count = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+            if (info == nil) {
+                continue;
+            }
+            NSNumber *alphaNum = info[(id)kCGWindowAlpha];
+            if (alphaNum != nil && alphaNum.doubleValue <= 0.01) {
+                continue;
+            }
+            NSDictionary *boundsDict = info[(id)kCGWindowBounds];
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (bounds.size.width < 2.0 || bounds.size.height < 2.0 || !CGRectContainsPoint(bounds, pt)) {
+                continue;
+            }
+
+            NSInteger layer = [info[(id)kCGWindowLayer] integerValue];
+            // 命中菜单栏、Dock、弹出菜单、状态栏悬浮窗等高层 UI，交由系统原生处理，不强行激活底层窗口
+            if (layer > 0) {
+                break;
+            }
+            // 忽略桌面背景层
+            if (layer < 0) {
+                continue;
+            }
+
+            pid_t pid = (pid_t)[info[(id)kCGWindowOwnerPID] intValue];
+            if (pid <= 0) {
+                continue;
+            }
+            if (pid != frontPid) {
+                // macOS 14+ 引入了 Cooperative Activation，NSApplicationActivateIgnoringOtherApps 已被弃用且对后台进程无效；
+                // 使用辅助功能权限的 kAXFrontmostAttribute 置顶目标应用，并辅以 activateWithOptions:0 双保险。
+                AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+                if (appElem != NULL) {
+                    AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute, kCFBooleanTrue);
+                    CFRelease(appElem);
+                }
+                NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if (target != nil && !target.active) {
+                    [target activateWithOptions:0];
+                }
+            }
+            break;
+        }
+        CFRelease(list);
+    }
+}

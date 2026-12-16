@@ -18,6 +18,9 @@ import (
 var (
 	user32                        = syscall.NewLazyDLL("user32.dll")
 	kernel32Hook                  = syscall.NewLazyDLL("kernel32.dll")
+	winmmHook                     = syscall.NewLazyDLL("winmm.dll")
+	procTimeBeginPeriod           = winmmHook.NewProc("timeBeginPeriod")
+	procTimeEndPeriod             = winmmHook.NewProc("timeEndPeriod")
 	procSetWindowsHookExW         = user32.NewProc("SetWindowsHookExW")
 	procUnhookWindowsHookEx       = user32.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx            = user32.NewProc("CallNextHookEx")
@@ -39,6 +42,7 @@ var (
 	procSetWindowPosHook          = user32.NewProc("SetWindowPos")
 	procSetLayeredWinAttr         = user32.NewProc("SetLayeredWindowAttributes")
 	procPostMessageWHook          = user32.NewProc("PostMessageW")
+	procGetAsyncKeyState          = user32.NewProc("GetAsyncKeyState")
 	procGetModuleHandleWHook      = kernel32Hook.NewProc("GetModuleHandleW")
 )
 
@@ -229,6 +233,19 @@ func (h *MasterHook) cancelEdgeTimerLocked() {
 	h.edgeStartSide = ""
 }
 
+func (h *MasterHook) syncModsFromOSLocked() {
+	isDown := func(vk uint32) bool {
+		ret, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+		return (ret & 0x8000) != 0
+	}
+	h.mods = WinModState{
+		Shift: isDown(VKLShift) || isDown(VKRShift),
+		Ctrl:  isDown(VKLControl) || isDown(VKRControl),
+		Alt:   isDown(VKLMenu) || isDown(VKRMenu),
+		Win:   isDown(VKLWin) || isDown(VKRWin),
+	}
+}
+
 func (h *MasterHook) SetRemoteActive(remote bool) {
 	if remote {
 		h.refreshScreenMetrics()
@@ -236,6 +253,7 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		ax, ay := h.anchorX, h.anchorY
 		hwnd := h.coverHwnd
 		h.anchorSettled = false
+		h.syncModsFromOSLocked()
 		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
 		if hwnd != 0 {
@@ -248,6 +266,7 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		hwnd := h.coverHwnd
 		h.cancelEdgeTimerLocked()
 		h.anchorSettled = false
+		h.mods = WinModState{}
 		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 		h.mu.Unlock()
 		if hwnd != 0 {
@@ -294,6 +313,11 @@ func (h *MasterHook) Run(ctx context.Context) error {
 	defer runtime.UnlockOSThread()
 
 	EnableDPIAwareness()
+	// 提升 Windows 系统定时器精度至 1ms，避免 UDP 鼠标节流器退化为 15.6ms (64Hz) 导致副机顿挫。
+	if procTimeBeginPeriod.Find() == nil {
+		procTimeBeginPeriod.Call(1)
+		defer procTimeEndPeriod.Call(1)
+	}
 	h.refreshScreenMetrics()
 
 	activeMasterHook = h
@@ -466,6 +490,9 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	if down && ((mods.Win && info.VkCode == VKL) || info.VkCode == vkSleep) {
+		h.mu.Lock()
+		h.mods = WinModState{}
+		h.mu.Unlock()
 		if h.cb.OnLockAll != nil {
 			go h.cb.OnLockAll()
 		}
@@ -541,8 +568,8 @@ func mouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 			h.anchorSettled = true
 		}
 		h.mu.Unlock()
-		// Drop physically impossible single-tick warp spikes.
-		if dx > 350 || dx < -350 || dy > 350 || dy < -350 {
+		// Drop physically impossible single-tick warp spikes (allow fast flicks on high-DPI mice).
+		if dx > 1200 || dx < -1200 || dy > 1200 || dy < -1200 {
 			procSetCursorPos.Call(uintptr(ax), uintptr(ay))
 			return 1
 		}

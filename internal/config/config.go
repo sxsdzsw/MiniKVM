@@ -69,7 +69,7 @@ func DefaultConfig() *Config {
 			TCPPort:           24800,
 			UDPPort:           24801,
 			HTTPPort:          24802,
-			MouseCoalesceMs:   5,
+			MouseCoalesceMs:   2,
 			FileRateLimitMBps: 30,
 			HeartbeatSec:      3,
 		},
@@ -239,7 +239,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("device.shared_secret is required")
 	}
 	if c.Network.MouseCoalesceMs <= 0 {
-		c.Network.MouseCoalesceMs = 5
+		c.Network.MouseCoalesceMs = 2
 	}
 	if c.Network.FileRateLimitMBps <= 0 {
 		c.Network.FileRateLimitMBps = 30

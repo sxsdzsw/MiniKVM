@@ -58,7 +58,7 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 	}
 
 	injector.SetOnReturnEdge(func(normY float64) {
-		_ = tcpClient.SendJSON(proto.PacketReturnEdge, proto.ReturnEdgeEvent{NormY: normY})
+		_ = tcpClient.SendJSONAsync(proto.PacketReturnEdge, proto.ReturnEdgeEvent{NormY: normY})
 	})
 
 	fileSrv := netchan.NewFileServer(httpListen, publicHTTPHost, a.cfg.Network.FileRateLimitMBps)
@@ -97,6 +97,18 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 		}
 	}()
 	go clipMgr.Run(ctx)
+
+	clipApplyCh := make(chan proto.ClipSyncEvent, 16)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-clipApplyCh:
+				clipMgr.ApplyRemote(ev)
+			}
+		}
+	}()
 
 	go func() {
 		tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
@@ -157,7 +169,10 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 			case proto.PacketClipSync:
 				var ev proto.ClipSyncEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
-					clipMgr.ApplyRemote(ev)
+					select {
+					case clipApplyCh <- ev:
+					default:
+					}
 				}
 			}
 		})

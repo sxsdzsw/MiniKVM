@@ -14,18 +14,33 @@ extern int goDarwinMasterEvent(
 
 static CFMachPortRef gEventTap = NULL;
 static CFRunLoopRef gTapRunLoop = NULL;
+static CGRect gCachedBounds = {{0, 0}, {0, 0}};
+static CFAbsoluteTime gCachedBoundsAt = 0.0;
 
-static CGRect mk_master_display_bounds(void) {
+static CGRect mk_master_display_bounds_force(void) {
     CGDirectDisplayID displays[16];
     uint32_t count = 0;
+    CGRect total;
     if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
-        return CGDisplayBounds(CGMainDisplayID());
+        total = CGDisplayBounds(CGMainDisplayID());
+    } else {
+        total = CGDisplayBounds(displays[0]);
+        for (uint32_t i = 1; i < count; i++) {
+            total = CGRectUnion(total, CGDisplayBounds(displays[i]));
+        }
     }
-    CGRect total = CGDisplayBounds(displays[0]);
-    for (uint32_t i = 1; i < count; i++) {
-        total = CGRectUnion(total, CGDisplayBounds(displays[i]));
-    }
+    gCachedBounds = total;
+    gCachedBoundsAt = CFAbsoluteTimeGetCurrent();
     return total;
+}
+
+// 缓存显示器边界，避免在每次高频鼠标事件中都触发 CGGetActiveDisplayList IPC
+static CGRect mk_master_display_bounds(void) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gCachedBoundsAt > 0.0 && (now - gCachedBoundsAt) < 2.0 && gCachedBounds.size.width > 0) {
+        return gCachedBounds;
+    }
+    return mk_master_display_bounds_force();
 }
 
 static CGEventRef masterTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {

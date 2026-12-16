@@ -70,8 +70,9 @@ func (a *miniKVMApp) startServerCore() error {
 			mouseUDP.AddDelta(dx, dy)
 		},
 		OnMouseButton: func(ev proto.MouseButtonEvent) {
+			mouseUDP.FlushNow()
 			if peer, ok := a.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketMouseButton, ev)
+				_ = peer.SendJSONAsync(proto.PacketMouseButton, ev)
 			}
 		},
 		OnMouseWheel: func(ev proto.MouseWheelEvent) {
@@ -84,17 +85,17 @@ func (a *miniKVMApp) startServerCore() error {
 					ev.DY = -ev.DY
 					ev.DX = -ev.DX
 				}
-				_ = peer.SendJSON(proto.PacketMouseWheel, ev)
+				_ = peer.SendJSONAsync(proto.PacketMouseWheel, ev)
 			}
 		},
 		OnKey: func(ev proto.KeyEvent) {
 			if peer, ok := a.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketKeyEvent, ev)
+				_ = peer.SendJSONAsync(proto.PacketKeyEvent, ev)
 			}
 		},
 		OnMediaKey: func(ev proto.MediaKeyEvent) {
 			if peer, ok := a.activePeer(); ok {
-				_ = peer.SendJSON(proto.PacketMediaKey, ev)
+				_ = peer.SendJSONAsync(proto.PacketMediaKey, ev)
 			}
 		},
 	})
@@ -119,6 +120,19 @@ func (a *miniKVMApp) startServerCore() error {
 			a.addLog("文件通道错误: %v", err)
 		}
 	}()
+	clipApplyCh := make(chan proto.ClipSyncEvent, 16)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-clipApplyCh:
+				clipMgr.ApplyRemote(ev)
+				tcpSrv.BroadcastJSON(ev.OriginDeviceID, proto.PacketClipSync, ev)
+			}
+		}
+	}()
+
 	go func() {
 		err := tcpSrv.Serve(ctx, func(peer *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
 			switch ptype {
@@ -138,8 +152,10 @@ func (a *miniKVMApp) startServerCore() error {
 			case proto.PacketClipSync:
 				var ev proto.ClipSyncEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
-					clipMgr.ApplyRemote(ev)
-					tcpSrv.BroadcastJSON(ev.OriginDeviceID, proto.PacketClipSync, ev)
+					select {
+					case clipApplyCh <- ev:
+					default:
+					}
 				}
 			}
 		})
