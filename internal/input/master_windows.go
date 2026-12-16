@@ -51,6 +51,13 @@ const (
 	whMouseLL    = 14
 
 	llmhfInjected = 0x00000001
+	llkhfInjected = 0x00000010
+
+	// 标记由 MiniKVM 自身通过 SendInput 补发的修饰键释放事件，防止低级键盘钩子重入误判。
+	miniKVMInjectedTag uintptr = 0x4D4B564D
+
+	vkProcessKey uint32 = 0xE5
+	vkPacket     uint32 = 0xE7
 
 	wmKeyDown    = 0x0100
 	wmKeyUp      = 0x0101
@@ -144,9 +151,18 @@ type MasterHook struct {
 	keyProbe      atomic.Bool
 	switchDelayMs atomic.Int64
 
-	mu            sync.Mutex
-	mods          WinModState
-	coverHwnd     uintptr
+	mu             sync.Mutex
+	mods           WinModState
+	lShift         bool
+	rShift         bool
+	lCtrl          bool
+	rCtrl          bool
+	lAlt           bool
+	rAlt           bool
+	lWin           bool
+	rWin           bool
+	remoteHeldKeys map[uint32]proto.KeyEvent
+	coverHwnd      uintptr
 	anchorX       int32
 	anchorY       int32
 	anchorSettled bool
@@ -166,8 +182,9 @@ var activeMasterHook *MasterHook
 
 func NewMasterHook(ctrlAsCmd bool, cb MasterCallbacks) *MasterHook {
 	h := &MasterHook{
-		translator: NewMXKeysTranslator(ctrlAsCmd),
-		cb:         cb,
+		translator:     NewMXKeysTranslator(ctrlAsCmd),
+		cb:             cb,
+		remoteHeldKeys: make(map[uint32]proto.KeyEvent),
 	}
 	// Default 0ms for instant dual-monitor edge crossing; user can raise in Web UI if desired.
 	h.switchDelayMs.Store(0)
@@ -233,16 +250,87 @@ func (h *MasterHook) cancelEdgeTimerLocked() {
 	h.edgeStartSide = ""
 }
 
-func (h *MasterHook) syncModsFromOSLocked() {
-	isDown := func(vk uint32) bool {
-		ret, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
-		return (ret & 0x8000) != 0
+func (h *MasterHook) resetModsLocked() {
+	h.lShift = false
+	h.rShift = false
+	h.lCtrl = false
+	h.rCtrl = false
+	h.lAlt = false
+	h.rAlt = false
+	h.lWin = false
+	h.rWin = false
+	h.mods = WinModState{}
+}
+
+// releaseLocalWindowsModifiers 主动释放 Windows 本机仍处于按下状态的修饰键，
+// 避免切屏瞬间 KeyUp 被吞导致本机或远端卡键。
+func releaseLocalWindowsModifiers() {
+	modVKs := []uint32{
+		VKLShift, VKRShift,
+		VKLControl, VKRControl,
+		VKLMenu, VKRMenu,
+		VKLWin, VKRWin,
 	}
-	h.mods = WinModState{
-		Shift: isDown(VKLShift) || isDown(VKRShift),
-		Ctrl:  isDown(VKLControl) || isDown(VKRControl),
-		Alt:   isDown(VKLMenu) || isDown(VKRMenu),
-		Win:   isDown(VKLWin) || isDown(VKRWin),
+	for _, vk := range modVKs {
+		ret, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+		if (ret & 0x8000) == 0 {
+			continue
+		}
+		flags := keyEventfKeyUp
+		switch vk {
+		case VKRControl, VKRMenu, VKLWin, VKRWin:
+			flags |= keyEventfExtendedKey
+		}
+		in := winKeybdInput{
+			Type: inputKeyboard,
+			Ki: keybdInput{
+				WVk:         uint16(vk),
+				DwFlags:     flags,
+				DwExtraInfo: miniKVMInjectedTag,
+			},
+		}
+		procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	}
+}
+
+// ReleaseRemoteKeys 仿照 Deskflow 机制：离开远端屏幕前，向远端补发所有尚未松开的按键
+// 以及全套修饰键的 KeyUp 事件，彻底消除切屏卡键。
+func (h *MasterHook) ReleaseRemoteKeys() {
+	h.mu.Lock()
+	held := make([]proto.KeyEvent, 0, len(h.remoteHeldKeys))
+	for _, ev := range h.remoteHeldKeys {
+		ev.Down = false
+		ev.Modifiers = 0
+		held = append(held, ev)
+	}
+	h.remoteHeldKeys = make(map[uint32]proto.KeyEvent)
+	h.resetModsLocked()
+	cb := h.cb.OnKey
+	h.mu.Unlock()
+
+	if cb == nil {
+		return
+	}
+	for _, ev := range held {
+		cb(ev)
+	}
+	// 无条件兜底释放 4 个核心修饰键，兼容尚未升级的旧版客户端。
+	for _, mod := range []struct {
+		mac uint16
+		vk  uint32
+	}{
+		{MacKeyCommand, VKLWin},
+		{MacKeyOption, VKLMenu},
+		{MacKeyControl, VKLControl},
+		{MacKeyShift, VKLShift},
+	} {
+		cb(proto.KeyEvent{
+			SourceOS:   "windows",
+			MacKeyCode: mod.mac,
+			WinVK:      mod.vk,
+			Down:       false,
+			Modifiers:  0,
+		})
 	}
 }
 
@@ -253,9 +341,12 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		ax, ay := h.anchorX, h.anchorY
 		hwnd := h.coverHwnd
 		h.anchorSettled = false
-		h.syncModsFromOSLocked()
+		h.resetModsLocked()
+		h.remoteHeldKeys = make(map[uint32]proto.KeyEvent)
 		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
+		// 切入远端前释放 Windows 残留修饰键，防止把未松开的快捷键带入 Mac。
+		releaseLocalWindowsModifiers()
 		if hwnd != 0 {
 			procPostMessageWHook.Call(hwnd, wmAppHideCursor, uintptr(ax), uintptr(ay))
 		}
@@ -266,13 +357,16 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		hwnd := h.coverHwnd
 		h.cancelEdgeTimerLocked()
 		h.anchorSettled = false
-		h.mods = WinModState{}
+		h.resetModsLocked()
+		h.remoteHeldKeys = make(map[uint32]proto.KeyEvent)
 		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 		h.mu.Unlock()
 		if hwnd != 0 {
 			procPostMessageWHook.Call(hwnd, wmAppShowCursor, 0, 0)
 		}
 		h.remoteActive.Store(false)
+		// 切回本机后也清理一次残留修饰键（例如使用 Ctrl+Alt+Shift+1 逃生舱切回）。
+		releaseLocalWindowsModifiers()
 	}
 }
 
@@ -466,6 +560,11 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	info := (*kbdLLHookStruct)(unsafe.Pointer(lParam))
+	// 放行由 MiniKVM 自己注入的修饰键释放事件，不干扰内部状态机。
+	if info.DwExtraInfo == miniKVMInjectedTag {
+		ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+		return ret
+	}
 	down := wParam == wmKeyDown || wParam == wmSysKeyDown
 	up := wParam == wmKeyUp || wParam == wmSysKeyUp
 	if !down && !up {
@@ -491,7 +590,7 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 
 	if down && ((mods.Win && info.VkCode == VKL) || info.VkCode == vkSleep) {
 		h.mu.Lock()
-		h.mods = WinModState{}
+		h.resetModsLocked()
 		h.mu.Unlock()
 		if h.cb.OnLockAll != nil {
 			go h.cb.OnLockAll()
@@ -508,15 +607,39 @@ func keyboardHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return ret
 	}
 
+	// 控远端期间忽略 Windows 中文输入法（如搜狗五笔/微软拼音）合成的 IME 占位键码，
+	// 防止无效键码发往 Mac 或干扰键位状态。
+	if info.VkCode == vkProcessKey || info.VkCode == vkPacket {
+		return 1
+	}
+
 	h.mu.Lock()
 	act := h.translator.Translate(info.VkCode, down, mods)
+	if act.Valid && !act.IsMedia {
+		act.Key.SourceOS = "windows"
+		act.Key.WinVK = info.VkCode
+		if down {
+			h.remoteHeldKeys[info.VkCode] = act.Key
+		} else {
+			delete(h.remoteHeldKeys, info.VkCode)
+		}
+	} else if !act.Valid {
+		rawEv := proto.KeyEvent{
+			SourceOS: "windows",
+			WinVK:    info.VkCode,
+			Down:     down,
+		}
+		if down {
+			h.remoteHeldKeys[info.VkCode] = rawEv
+		} else {
+			delete(h.remoteHeldKeys, info.VkCode)
+		}
+	}
 	h.mu.Unlock()
 	if act.Valid {
 		if act.IsMedia && h.cb.OnMediaKey != nil {
 			h.cb.OnMediaKey(act.Media)
 		} else if !act.IsMedia && h.cb.OnKey != nil {
-			act.Key.SourceOS = "windows"
-			act.Key.WinVK = info.VkCode
 			h.cb.OnKey(act.Key)
 		}
 	} else if h.cb.OnKey != nil {
@@ -713,13 +836,29 @@ func (h *MasterHook) emitButton(btn proto.MouseButton, down bool) {
 
 func (h *MasterHook) updateMods(vk uint32, down bool) {
 	switch vk {
-	case VKLShift, VKRShift:
-		h.mods.Shift = down
-	case VKLControl, VKRControl:
-		h.mods.Ctrl = down
-	case VKLMenu, VKRMenu:
-		h.mods.Alt = down
-	case VKLWin, VKRWin:
-		h.mods.Win = down
+	case VKLShift:
+		h.lShift = down
+		h.mods.Shift = h.lShift || h.rShift
+	case VKRShift:
+		h.rShift = down
+		h.mods.Shift = h.lShift || h.rShift
+	case VKLControl:
+		h.lCtrl = down
+		h.mods.Ctrl = h.lCtrl || h.rCtrl
+	case VKRControl:
+		h.rCtrl = down
+		h.mods.Ctrl = h.lCtrl || h.rCtrl
+	case VKLMenu:
+		h.lAlt = down
+		h.mods.Alt = h.lAlt || h.rAlt
+	case VKRMenu:
+		h.rAlt = down
+		h.mods.Alt = h.lAlt || h.rAlt
+	case VKLWin:
+		h.lWin = down
+		h.mods.Win = h.lWin || h.rWin
+	case VKRWin:
+		h.rWin = down
+		h.mods.Win = h.lWin || h.rWin
 	}
 }

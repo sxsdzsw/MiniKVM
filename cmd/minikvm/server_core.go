@@ -284,11 +284,21 @@ func (a *miniKVMApp) activePeer() (*netchan.ControlPeer, bool) {
 
 func (a *miniKVMApp) switchToWindows(returnFromEdge string, normY float64) {
 	a.mu.Lock()
+	hadClient := a.activeClient != nil
+	hook := a.hook
+	a.mu.Unlock()
+
+	// 离开远端屏幕前，先在 activeClient 尚未清空时补发全部残留按键与修饰键释放事件。
+	if hadClient && hook != nil {
+		hook.ReleaseRemoteKeys()
+	}
+
+	a.mu.Lock()
 	prev := a.activeClient
 	a.activeClient = nil
 	a.lastFocusSwitch = time.Now()
 	mouseUDP := a.mouseUDP
-	hook := a.hook
+	hook = a.hook
 	srv := a.tcpSrv
 	a.mu.Unlock()
 
@@ -334,6 +344,13 @@ func (a *miniKVMApp) switchToClient(ep *config.ClientEndpoint, masterEdge string
 	udpAddr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", ep.Host, ep.UDPPort))
 	if err != nil {
 		return
+	}
+
+	a.mu.Lock()
+	needReleaseOld := a.activeClient != nil && a.activeClient.ID != ep.ID
+	a.mu.Unlock()
+	if needReleaseOld {
+		hook.ReleaseRemoteKeys()
 	}
 
 	a.mu.Lock()

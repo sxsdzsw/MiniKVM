@@ -76,6 +76,7 @@ type ClientInjector struct {
 	mu                 sync.Mutex
 	focused            bool
 	activeButton       int
+	heldKeys           map[uint16]bool
 	returnEdge         int // 0=none, 1=left returns to Master, 2=right returns to Master
 	returnBlockedUntil time.Time
 
@@ -98,7 +99,50 @@ type ClientInjector struct {
 }
 
 func NewClientInjector() *ClientInjector {
-	return &ClientInjector{}
+	return &ClientInjector{
+		heldKeys: make(map[uint16]bool),
+	}
+}
+
+func (c *ClientInjector) drainHeldKeysLocked() []uint16 {
+	if len(c.heldKeys) == 0 {
+		return nil
+	}
+	keys := make([]uint16, 0, len(c.heldKeys))
+	for vk := range c.heldKeys {
+		keys = append(keys, vk)
+	}
+	c.heldKeys = make(map[uint16]bool)
+	return keys
+}
+
+func releaseWinClientInputs(heldVKs []uint16, activeBtn int) {
+	if activeBtn != 0 {
+		var flag uint32
+		switch activeBtn {
+		case 1:
+			flag = mouseEventfLeftUp
+		case 2:
+			flag = mouseEventfRightUp
+		case 3:
+			flag = mouseEventfMiddleUp
+		}
+		if flag != 0 {
+			in := winMouseInput{Type: inputMouse, Mi: mouseInput{DwFlags: flag}}
+			procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+		}
+	}
+	for _, vk := range heldVKs {
+		sendWinVK(vk, false)
+	}
+	for _, vk := range []uint16{
+		uint16(VKLShift), uint16(VKRShift),
+		uint16(VKLControl), uint16(VKRControl),
+		uint16(VKLMenu), uint16(VKRMenu),
+		uint16(VKLWin), uint16(VKRWin),
+	} {
+		sendWinVK(vk, false)
+	}
 }
 
 func CheckAccessibility(_ bool) bool {
@@ -129,6 +173,9 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 
 	c.mu.Lock()
 	c.focused = true
+	prevBtn := c.activeButton
+	c.activeButton = 0
+	held := c.drainHeldKeysLocked()
 	c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight = vLeft, vTop, vRight, vBottom, vHeight
 	c.hasBounds = true
 	switch masterEdge {
@@ -143,6 +190,8 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	hasSaved := c.hasSavedPos
 	sx, sy := c.savedX, c.savedY
 	c.mu.Unlock()
+
+	releaseWinClientInputs(held, prevBtn)
 
 	var targetX, targetY int32
 	var needWarp bool
@@ -194,6 +243,8 @@ func (c *ClientInjector) OnFocusLeave() {
 	cx, cy := c.curX, c.curY
 	hasBounds := c.hasBounds
 	vRight, vBottom := c.vRight, c.vBottom
+	prevBtn := c.activeButton
+	held := c.drainHeldKeysLocked()
 	if wasFocused && hasPos {
 		c.savedX = cx
 		c.savedY = cy
@@ -204,6 +255,8 @@ func (c *ClientInjector) OnFocusLeave() {
 	c.returnEdge = 0
 	c.hasCurPos = false
 	c.mu.Unlock()
+
+	releaseWinClientInputs(held, prevBtn)
 
 	if wasFocused && !hasPos {
 		var cur point
@@ -282,10 +335,12 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 
 	if allowRet && !inCorner && btn == 0 {
 		if (retEdge == 2 && nx >= vRight && dx > 0) || (retEdge == 1 && nx <= vLeft && dx < 0) {
+			held := c.drainHeldKeysLocked()
 			c.focused = false
 			c.returnEdge = 0
 			c.hasCurPos = false
 			c.mu.Unlock()
+			releaseWinClientInputs(held, 0)
 			procSetCursorPos.Call(uintptr(vRight), uintptr(vBottom))
 			if cb != nil {
 				cb(normY)
@@ -383,6 +438,16 @@ func (c *ClientInjector) KeyEvent(ev proto.KeyEvent) {
 			return
 		}
 	}
+	c.mu.Lock()
+	if ev.Down {
+		if c.heldKeys == nil {
+			c.heldKeys = make(map[uint16]bool)
+		}
+		c.heldKeys[uint16(vk)] = true
+	} else {
+		delete(c.heldKeys, uint16(vk))
+	}
+	c.mu.Unlock()
 	sendWinVK(uint16(vk), ev.Down)
 }
 

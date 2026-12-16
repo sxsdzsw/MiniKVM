@@ -12,6 +12,8 @@
 - [x] 实现 `internal/clip`：防循环控制器、gzip 压缩/解压、按需文件拉取，以及 Windows（`CF_UNICODETEXT` / `PNG` + `CF_DIB` 双向转换 / `CF_HDROP` 读写）与 macOS（`NSPasteboard` 文本、PNG/TIFF 图片、文件 URL）全量适配。
 - [x] 实现 `internal/tray`：Windows 原生 `Shell_NotifyIconW` 系统托盘（右键切换焦点与退出）与 macOS 原生 `NSStatusBar` 菜单栏图标（实时显示 Active/Standby 状态与退出），均支持 `-headless` 关闭。
 
+- [x] 实现 Deskflow 级切屏自动释放修饰键与残留按键机制（双端进/出屏、边缘回切、断线重连全覆盖），修复 macOS `activeModFlags` 被语义快捷键污染导致鼠标点击卡键、修复 macOS 修饰键改用标准 `kCGEventFlagsChanged` 以兼容中文输入法、过滤 Windows 搜狗五笔/微软拼音 IME 占位键码（`VK_PROCESSKEY`/`VK_PACKET`）。
+
 ## 待办 / 下一步
-- [ ] 在 macOS 上使用 Go 1.22+ 执行 `make test`、`make build-client`、`make build-master` 验证编译与单测。
+- [ ] 在 macOS 上执行 `git pull && make test && make all` 编译新版 `MiniKVM.app` 与 `MiniKVM.exe`，并替换双端程序实机验证切屏与中文输入法体验。
 - [ ] 在 Windows 11 + 两台 macOS 实机局域网联调。

@@ -46,11 +46,12 @@ type MasterHook struct {
 	switchDelayMs atomic.Int64
 	ctrlAsCmd     atomic.Bool
 
-	mu            sync.Mutex
-	lastFlags     uint64
-	edgeStartSide string
-	edgeTimer     *time.Timer
-	cooldownUntil time.Time
+	mu             sync.Mutex
+	lastFlags      uint64
+	remoteHeldKeys map[uint16]proto.KeyEvent
+	edgeStartSide  string
+	edgeTimer      *time.Timer
+	cooldownUntil  time.Time
 }
 
 var (
@@ -65,7 +66,10 @@ func LockWorkStation() {
 }
 
 func NewMasterHook(ctrlAsCmd bool, cb MasterCallbacks) *MasterHook {
-	h := &MasterHook{cb: cb}
+	h := &MasterHook{
+		cb:             cb,
+		remoteHeldKeys: make(map[uint16]proto.KeyEvent),
+	}
 	h.ctrlAsCmd.Store(ctrlAsCmd)
 	h.switchDelayMs.Store(0)
 	return h
@@ -89,15 +93,51 @@ func (h *MasterHook) cancelEdgeTimerLocked() {
 	h.edgeStartSide = ""
 }
 
+// ReleaseRemoteKeys 离开远端屏幕前，向远端补发尚未松开的按键与全套修饰键释放事件。
+func (h *MasterHook) ReleaseRemoteKeys() {
+	h.mu.Lock()
+	held := make([]proto.KeyEvent, 0, len(h.remoteHeldKeys))
+	for _, ev := range h.remoteHeldKeys {
+		ev.Down = false
+		ev.Modifiers = 0
+		held = append(held, ev)
+	}
+	h.remoteHeldKeys = make(map[uint16]proto.KeyEvent)
+	h.lastFlags = 0
+	cb := h.cb.OnKey
+	h.mu.Unlock()
+
+	if cb == nil {
+		return
+	}
+	for _, ev := range held {
+		cb(ev)
+	}
+	for _, mk := range []uint16{MacKeyCommand, MacKeyOption, MacKeyControl, MacKeyShift} {
+		vk, _ := MapMacKeyToWinVK(mk)
+		cb(proto.KeyEvent{
+			SourceOS:   "darwin",
+			MacKeyCode: mk,
+			WinVK:      vk,
+			Down:       false,
+			Modifiers:  0,
+		})
+	}
+}
+
 func (h *MasterHook) SetRemoteActive(remote bool) {
 	if remote {
 		h.mu.Lock()
+		h.lastFlags = 0
+		h.remoteHeldKeys = make(map[uint16]proto.KeyEvent)
 		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
 		C.mk_master_set_remote_cursor(1)
 		h.remoteActive.Store(true)
 	} else {
 		h.mu.Lock()
+		h.lastFlags = 0
+		h.remoteHeldKeys = make(map[uint16]proto.KeyEvent)
 		h.cancelEdgeTimerLocked()
 		h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 		h.mu.Unlock()
@@ -229,30 +269,44 @@ func goDarwinMasterEvent(
 	case 4: // Key down / up
 		if h.cb.OnKey != nil {
 			vk, _ := MapMacKeyToWinVK(uint16(keycode))
-			h.cb.OnKey(proto.KeyEvent{
+			ev := proto.KeyEvent{
 				SourceOS:   "darwin",
 				MacKeyCode: uint16(keycode),
 				WinVK:      vk,
 				Down:       down != 0,
 				Modifiers:  mods,
-			})
+			}
+			h.mu.Lock()
+			if ev.Down {
+				h.remoteHeldKeys[uint16(keycode)] = ev
+			} else {
+				delete(h.remoteHeldKeys, uint16(keycode))
+			}
+			h.mu.Unlock()
+			h.cb.OnKey(ev)
 		}
 		return 1
 	case 5: // Modifier flags changed
 		h.mu.Lock()
 		prev := h.lastFlags
 		h.lastFlags = uint64(flags)
-		h.mu.Unlock()
 		isDown := uint64(flags) > prev
+		vk, _ := MapMacKeyToWinVK(uint16(keycode))
+		ev := proto.KeyEvent{
+			SourceOS:   "darwin",
+			MacKeyCode: uint16(keycode),
+			WinVK:      vk,
+			Down:       isDown,
+			Modifiers:  mods,
+		}
+		if isDown {
+			h.remoteHeldKeys[uint16(keycode)] = ev
+		} else {
+			delete(h.remoteHeldKeys, uint16(keycode))
+		}
+		h.mu.Unlock()
 		if h.cb.OnKey != nil {
-			vk, _ := MapMacKeyToWinVK(uint16(keycode))
-			h.cb.OnKey(proto.KeyEvent{
-				SourceOS:   "darwin",
-				MacKeyCode: uint16(keycode),
-				WinVK:      vk,
-				Down:       isDown,
-				Modifiers:  mods,
-			})
+			h.cb.OnKey(ev)
 		}
 		return 1
 	}

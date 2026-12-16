@@ -30,6 +30,7 @@ func NewMasterHook(_ bool, _ MasterCallbacks) *MasterHook { return &MasterHook{}
 func (*MasterHook) SetCtrlAsCmd(_ bool)               {}
 func (*MasterHook) SetSwitchDelayMs(_ int)            {}
 func (*MasterHook) SetKeyProbe(_ bool)                {}
+func (*MasterHook) ReleaseRemoteKeys()                {}
 func (*MasterHook) SetRemoteActive(_ bool)            {}
 func (*MasterHook) WarpToEdge(_ string, _ float64)    {}
 func (*MasterHook) Run(_ context.Context) error {

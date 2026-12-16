@@ -172,6 +172,18 @@ static void mk_key_event(uint16_t keycode, int down, uint64_t cgFlags) {
     }
 }
 
+// macOS 原生修饰键事件使用 kCGEventFlagsChanged，可被系统与中文输入法准确识别，
+// 且在传入 cgFlags=0 时能够彻底清零 WindowServer 会话级修饰键掩码。
+static void mk_modifier_event(uint16_t keycode, uint64_t cgFlags) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(mk_event_source(), (CGKeyCode)keycode, false);
+    if (ev != NULL) {
+        CGEventSetType(ev, kCGEventFlagsChanged);
+        CGEventSetFlags(ev, (CGEventFlags)cgFlags);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
 extern void mk_post_media_key(int nxKeyType, int down);
 extern void mk_lock_screen_now(void);
 extern void mk_activate_window_at(double x, double y);
@@ -205,6 +217,7 @@ type ClientInjector struct {
 	activeEventNum     int64
 	nextEventNum       int64
 	activeModFlags     uint64
+	heldKeys           map[uint16]bool
 	returnEdge         int // 0=none, 1=left returns to Master, 2=right returns to Master
 	returnBlockedUntil time.Time
 
@@ -239,7 +252,9 @@ type ClientInjector struct {
 }
 
 func NewClientInjector() *ClientInjector {
-	return &ClientInjector{}
+	return &ClientInjector{
+		heldKeys: make(map[uint16]bool),
+	}
 }
 
 func CheckAccessibility(prompt bool) bool {
@@ -262,19 +277,36 @@ func (c *ClientInjector) refreshBounds() (minX, minY, maxX, maxY float64) {
 	return float64(cMinX), float64(cMinY), float64(cMaxX), float64(cMaxY)
 }
 
-func releaseModifierKeys(mask uint64) {
-	if mask&uint64(C.kCGEventFlagMaskCommand) != 0 {
-		C.mk_key_event(C.uint16_t(MacKeyCommand), 0, 0)
+// releaseAllInputs 仿照 Deskflow 机制：无条件释放所有已按下的普通键、鼠标键以及
+// 全部 8 个左右修饰键，防止切屏或断连后 macOS 残留 Cmd/Ctrl/Option/Shift 状态。
+func releaseAllInputs(heldKeys []uint16, activeBtn int, x, y float64) {
+	if activeBtn != 0 {
+		C.mk_mouse_button_at(C.int(activeBtn), 0, C.double(x), C.double(y), 1, 0, 0)
 	}
-	if mask&uint64(C.kCGEventFlagMaskAlternate) != 0 {
-		C.mk_key_event(C.uint16_t(MacKeyOption), 0, 0)
+	for _, code := range heldKeys {
+		C.mk_key_event(C.uint16_t(code), 0, 0)
 	}
-	if mask&uint64(C.kCGEventFlagMaskControl) != 0 {
-		C.mk_key_event(C.uint16_t(MacKeyControl), 0, 0)
+	allModCodes := []uint16{
+		MacKeyCommand, 0x36, // Left / Right Command
+		MacKeyOption, 0x3D,  // Left / Right Option
+		MacKeyControl, 0x3E, // Left / Right Control
+		MacKeyShift, 0x3C,   // Left / Right Shift
 	}
-	if mask&uint64(C.kCGEventFlagMaskShift) != 0 {
-		C.mk_key_event(C.uint16_t(MacKeyShift), 0, 0)
+	for _, code := range allModCodes {
+		C.mk_modifier_event(C.uint16_t(code), 0)
 	}
+}
+
+func (c *ClientInjector) drainHeldKeysLocked() []uint16 {
+	if len(c.heldKeys) == 0 {
+		return nil
+	}
+	keys := make([]uint16, 0, len(c.heldKeys))
+	for code := range c.heldKeys {
+		keys = append(keys, code)
+	}
+	c.heldKeys = make(map[uint16]bool)
+	return keys
 }
 
 // OnFocusEnter sets up the return edge with a 200ms grace period to prevent instant bounce-back.
@@ -290,10 +322,12 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 
 	c.mu.Lock()
 	c.focused = true
+	prevBtn := c.activeButton
+	prevX, prevY := c.curX, c.curY
 	c.activeButton = 0
 	c.dragStarted = false
-	staleMods := c.activeModFlags
 	c.activeModFlags = 0
+	held := c.drainHeldKeysLocked()
 	c.minX, c.minY, c.maxX, c.maxY = minX, minY, maxX, maxY
 	c.hasBounds = true
 	switch masterEdge {
@@ -309,9 +343,8 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	sx, sy := c.savedX, c.savedY
 	c.mu.Unlock()
 
-	if staleMods != 0 {
-		releaseModifierKeys(staleMods)
-	}
+	// 进入 Mac 屏幕前无条件清零所有修饰键和残留按键，避免沿用异常会话标志。
+	releaseAllInputs(held, prevBtn, prevX, prevY)
 
 	var targetX, targetY float64
 	var needWarp bool
@@ -368,7 +401,8 @@ func (c *ClientInjector) OnFocusLeave() {
 	cx, cy := c.curX, c.curY
 	hasBounds := c.hasBounds
 	hideX, hideY := c.maxX, c.maxY
-	staleMods := c.activeModFlags
+	prevBtn := c.activeButton
+	held := c.drainHeldKeysLocked()
 	if wasFocused && hasPos {
 		c.savedX = cx
 		c.savedY = cy
@@ -382,9 +416,8 @@ func (c *ClientInjector) OnFocusLeave() {
 	c.hasCurPos = false
 	c.mu.Unlock()
 
-	if staleMods != 0 {
-		releaseModifierKeys(staleMods)
-	}
+	// 离开 Mac 屏幕时无条件释放所有修饰键、普通键和鼠标按键。
+	releaseAllInputs(held, prevBtn, cx, cy)
 	if wasFocused && !hasPos {
 		var rx, ry C.double
 		C.mk_get_cursor_pos(&rx, &ry)
@@ -463,15 +496,13 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 
 	if allowRet && !inCorner && btn == 0 {
 		if (retEdge == 2 && nx >= maxX && dx > 0) || (retEdge == 1 && nx <= minX && dx < 0) {
-			staleMods := c.activeModFlags
+			held := c.drainHeldKeysLocked()
 			c.focused = false
 			c.activeModFlags = 0
 			c.returnEdge = 0
 			c.hasCurPos = false
 			c.mu.Unlock()
-			if staleMods != 0 {
-				releaseModifierKeys(staleMods)
-			}
+			releaseAllInputs(held, 0, nx, ny)
 			C.mk_warp_cursor_abs(C.double(maxX), C.double(maxY), 0)
 			if cb != nil {
 				cb(normY)
@@ -633,36 +664,61 @@ func (c *ClientInjector) KeyEvent(ev proto.KeyEvent) {
 		flags |= uint64(C.kCGEventFlagMaskCommand)
 	}
 
+	isModifier := false
+	var modFlagsAfter uint64
+
 	c.mu.Lock()
 	switch ev.MacKeyCode {
 	case MacKeyShift, 0x3C:
+		isModifier = true
 		if ev.Down {
 			c.activeModFlags |= uint64(C.kCGEventFlagMaskShift)
 		} else {
 			c.activeModFlags &^= uint64(C.kCGEventFlagMaskShift)
 		}
+		modFlagsAfter = c.activeModFlags
 	case MacKeyControl, 0x3E:
+		isModifier = true
 		if ev.Down {
 			c.activeModFlags |= uint64(C.kCGEventFlagMaskControl)
 		} else {
 			c.activeModFlags &^= uint64(C.kCGEventFlagMaskControl)
 		}
+		modFlagsAfter = c.activeModFlags
 	case MacKeyOption, 0x3D:
+		isModifier = true
 		if ev.Down {
 			c.activeModFlags |= uint64(C.kCGEventFlagMaskAlternate)
 		} else {
 			c.activeModFlags &^= uint64(C.kCGEventFlagMaskAlternate)
 		}
+		modFlagsAfter = c.activeModFlags
 	case MacKeyCommand, 0x36:
+		isModifier = true
 		if ev.Down {
 			c.activeModFlags |= uint64(C.kCGEventFlagMaskCommand)
 		} else {
 			c.activeModFlags &^= uint64(C.kCGEventFlagMaskCommand)
 		}
+		modFlagsAfter = c.activeModFlags
 	default:
-		c.activeModFlags = flags
+		// 普通键事件绝不覆盖 c.activeModFlags，防止语义快捷键（如 Win+Tab -> Ctrl+Up）
+		// 把硬编码修饰键残留在 c.activeModFlags 中导致后续鼠标点击一直带 Cmd/Ctrl。
+		if ev.Down {
+			if c.heldKeys == nil {
+				c.heldKeys = make(map[uint16]bool)
+			}
+			c.heldKeys[ev.MacKeyCode] = true
+		} else {
+			delete(c.heldKeys, ev.MacKeyCode)
+		}
 	}
 	c.mu.Unlock()
+
+	if isModifier {
+		C.mk_modifier_event(C.uint16_t(ev.MacKeyCode), C.uint64_t(modFlagsAfter))
+		return
+	}
 
 	down := 0
 	if ev.Down {
