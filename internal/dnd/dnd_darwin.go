@@ -1,0 +1,231 @@
+//go:build darwin
+
+package dnd
+
+/*
+#cgo LDFLAGS: -framework AppKit -framework Foundation -framework CoreGraphics
+#include <stdlib.h>
+#include <stdint.h>
+
+extern void mk_dnd_init(void);
+extern void mk_dnd_probe_show(double cgX, double cgY);
+extern void mk_dnd_probe_hide(void);
+extern void mk_dnd_cancel_source(void);
+extern int mk_dnd_begin_target(double cgX, double cgY, int kind, const char *filesNewline, const void *data, int dataLen);
+extern void mk_dnd_cancel_target(void);
+extern void mk_dnd_shutdown(void);
+*/
+import "C"
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"minikvm/internal/proto"
+)
+
+const (
+	cKindFiles = 1
+	cKindImage = 2
+	cKindText  = 3
+)
+
+type darwinBackend struct {
+	mu          sync.Mutex
+	probeCh     chan Payload
+	probeActive bool
+	onTargetEnd func(completed bool)
+}
+
+var (
+	darwinMu sync.Mutex
+	darwinBe *darwinBackend
+)
+
+// NewBackend returns the macOS AppKit dual-NSPanel drag-and-drop backend.
+func NewBackend() Backend {
+	return &darwinBackend{}
+}
+
+func (b *darwinBackend) Start(_ context.Context) error {
+	darwinMu.Lock()
+	darwinBe = b
+	darwinMu.Unlock()
+	C.mk_dnd_init()
+	return nil
+}
+
+func (b *darwinBackend) Stop() {
+	b.mu.Lock()
+	b.probeActive = false
+	b.onTargetEnd = nil
+	b.mu.Unlock()
+	C.mk_dnd_shutdown()
+	darwinMu.Lock()
+	if darwinBe == b {
+		darwinBe = nil
+	}
+	darwinMu.Unlock()
+}
+
+func (b *darwinBackend) ProbeCapture(x, y float64, timeout time.Duration) (Payload, bool) {
+	if timeout <= 0 {
+		timeout = 140 * time.Millisecond
+	}
+	ch := make(chan Payload, 1)
+	b.mu.Lock()
+	b.probeCh = ch
+	b.probeActive = true
+	b.mu.Unlock()
+
+	C.mk_dnd_probe_show(C.double(x), C.double(y))
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case payload := <-ch:
+		b.mu.Lock()
+		b.probeActive = false
+		b.probeCh = nil
+		b.mu.Unlock()
+		C.mk_dnd_probe_hide()
+		if payload.Empty() {
+			return Payload{}, false
+		}
+		return payload, true
+	case <-timer.C:
+		b.mu.Lock()
+		b.probeActive = false
+		b.probeCh = nil
+		b.mu.Unlock()
+		C.mk_dnd_probe_hide()
+		return Payload{}, false
+	}
+}
+
+func (b *darwinBackend) CancelSourceDrag() {
+	C.mk_dnd_cancel_source()
+}
+
+func (b *darwinBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool)) error {
+	if payload.Empty() {
+		return errors.New("empty drag payload")
+	}
+
+	var cKind C.int
+	var cFiles *C.char
+	var cData unsafe.Pointer
+	var cDataLen C.int
+
+	switch payload.Kind {
+	case proto.ClipKindFiles:
+		cKind = cKindFiles
+		cFiles = C.CString(strings.Join(payload.Files, "\n"))
+		defer C.free(unsafe.Pointer(cFiles))
+	case proto.ClipKindImage:
+		cKind = cKindImage
+		if len(payload.Data) > 0 {
+			cData = C.CBytes(payload.Data)
+			defer C.free(cData)
+			cDataLen = C.int(len(payload.Data))
+		}
+	case proto.ClipKindText:
+		cKind = cKindText
+		if len(payload.Data) > 0 {
+			cData = C.CBytes(payload.Data)
+			defer C.free(cData)
+			cDataLen = C.int(len(payload.Data))
+		}
+	default:
+		return errors.New("unsupported drag payload kind")
+	}
+
+	b.mu.Lock()
+	b.onTargetEnd = onEnd
+	b.mu.Unlock()
+
+	if rc := C.mk_dnd_begin_target(C.double(x), C.double(y), cKind, cFiles, cData, cDataLen); rc != 0 {
+		b.mu.Lock()
+		b.onTargetEnd = nil
+		b.mu.Unlock()
+		return errors.New("failed to start macOS native dragging session")
+	}
+	return nil
+}
+
+func (b *darwinBackend) CancelTargetDrag() {
+	C.mk_dnd_cancel_target()
+}
+
+//export goDarwinDnDCaptured
+func goDarwinDnDCaptured(kind C.int, filesCStr *C.char, dataPtr unsafe.Pointer, dataLen C.int) {
+	darwinMu.Lock()
+	b := darwinBe
+	darwinMu.Unlock()
+	if b == nil {
+		return
+	}
+
+	var p Payload
+	switch int(kind) {
+	case cKindFiles:
+		if filesCStr != nil {
+			raw := C.GoString(filesCStr)
+			for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+				if line != "" {
+					p.Files = append(p.Files, line)
+				}
+			}
+			if len(p.Files) > 0 {
+				p.Kind = proto.ClipKindFiles
+			}
+		}
+	case cKindImage:
+		if dataPtr != nil && dataLen > 0 {
+			p.Kind = proto.ClipKindImage
+			p.Data = C.GoBytes(dataPtr, dataLen)
+		}
+	case cKindText:
+		if dataPtr != nil && dataLen > 0 {
+			p.Kind = proto.ClipKindText
+			p.Data = C.GoBytes(dataPtr, dataLen)
+		}
+	}
+
+	if p.Empty() {
+		return
+	}
+
+	b.mu.Lock()
+	ch := b.probeCh
+	active := b.probeActive
+	b.mu.Unlock()
+	if active && ch != nil {
+		select {
+		case ch <- p:
+		default:
+		}
+	}
+}
+
+//export goDarwinDnDTargetEnded
+func goDarwinDnDTargetEnded(completed C.int) {
+	darwinMu.Lock()
+	b := darwinBe
+	darwinMu.Unlock()
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	cb := b.onTargetEnd
+	b.onTargetEnd = nil
+	b.mu.Unlock()
+	if cb != nil {
+		go cb(completed != 0)
+	}
+}

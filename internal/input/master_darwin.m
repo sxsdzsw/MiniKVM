@@ -54,6 +54,11 @@ static CGEventRef masterTapCallback(CGEventTapProxy proxy, CGEventType type, CGE
         return event;
     }
 
+    // 放行 MiniKVM 跨屏拖拽模块自己注入的合成事件，防止重入边缘探测。
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 0x4D4B444E) {
+        return event;
+    }
+
     CGRect b = mk_master_display_bounds();
     double minX = b.origin.x;
     double minY = b.origin.y;
@@ -69,10 +74,20 @@ static CGEventRef masterTapCallback(CGEventTapProxy proxy, CGEventType type, CGE
 
     switch (type) {
     case kCGEventMouseMoved:
+        kind = 1;
+        dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+        dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+        break;
     case kCGEventLeftMouseDragged:
+        kind = 1;
+        btn = 1;
+        dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+        dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+        break;
     case kCGEventRightMouseDragged:
     case kCGEventOtherMouseDragged:
         kind = 1;
+        btn = 2;
         dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
         dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
         break;
@@ -126,7 +141,7 @@ void mk_master_set_remote_cursor(int remote) {
     }
 }
 
-void mk_master_warp_to_edge(int isRight, double normY) {
+void mk_master_warp_to_edge_pos(int isRight, double normY, double *outX, double *outY) {
     CGRect b = mk_master_display_bounds();
     if (normY < 0.0) normY = 0.0;
     if (normY > 1.0) normY = 1.0;
@@ -134,6 +149,29 @@ void mk_master_warp_to_edge(int isRight, double normY) {
     double y = b.origin.y + normY * (b.size.height - 1.0);
     CGAssociateMouseAndMouseCursorPosition(true);
     CGWarpMouseCursorPosition(CGPointMake(x, y));
+    if (outX != NULL) *outX = x;
+    if (outY != NULL) *outY = y;
+}
+
+void mk_master_warp_to_edge(int isRight, double normY) {
+    mk_master_warp_to_edge_pos(isRight, normY, NULL, NULL);
+}
+
+int mk_master_is_left_down(void) {
+    return CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft) ? 1 : 0;
+}
+
+void mk_master_cursor_pos(double *outX, double *outY) {
+    CGEventRef cur = CGEventCreate(NULL);
+    if (cur == NULL) {
+        if (outX) *outX = 0;
+        if (outY) *outY = 0;
+        return;
+    }
+    CGPoint pt = CGEventGetLocation(cur);
+    CFRelease(cur);
+    if (outX) *outX = pt.x;
+    if (outY) *outY = pt.y;
 }
 
 int mk_master_run_tap(void) {

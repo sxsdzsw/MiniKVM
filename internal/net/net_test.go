@@ -1,6 +1,7 @@
 package netchan
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"net"
@@ -88,5 +89,67 @@ func TestRateLimitedFileServer(t *testing.T) {
 	}
 	if !bytes.Equal(out.Bytes(), content) {
 		t.Fatalf("payload mismatch")
+	}
+}
+
+func TestDirectoryTarStreamDownloadAndZipSlipGuard(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srcRoot := t.TempDir()
+	folder := filepath.Join(srcRoot, "测试文件夹")
+	subDir := filepath.Join(folder, "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "a.txt"), []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "b.bin"), []byte{1, 2, 3, 4}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	fs := NewFileServer(addr, addr, 100)
+	go func() {
+		_ = fs.Serve(ctx)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	metas, err := fs.RegisterFiles([]string{folder})
+	if err != nil || len(metas) != 1 {
+		t.Fatalf("RegisterFiles dir failed: err=%v metas=%+v", err, metas)
+	}
+	if !metas[0].IsDir || metas[0].Name != "测试文件夹" || metas[0].Size != 9 {
+		t.Fatalf("unexpected dir meta: %+v", metas[0])
+	}
+
+	destRoot := t.TempDir()
+	gotDir, err := DownloadFile(ctx, metas[0], destRoot)
+	if err != nil {
+		t.Fatalf("DownloadFile dir failed: %v", err)
+	}
+	b1, err := os.ReadFile(filepath.Join(gotDir, "a.txt"))
+	if err != nil || string(b1) != "alpha" {
+		t.Fatalf("expected alpha, got %q err=%v", string(b1), err)
+	}
+	b2, err := os.ReadFile(filepath.Join(gotDir, "nested", "b.bin"))
+	if err != nil || !bytes.Equal(b2, []byte{1, 2, 3, 4}) {
+		t.Fatalf("expected nested binary match, got %v err=%v", b2, err)
+	}
+
+	var badTar bytes.Buffer
+	tw := tar.NewWriter(&badTar)
+	_ = tw.WriteHeader(&tar.Header{Name: "../escape.txt", Mode: 0o644, Size: 3})
+	_, _ = tw.Write([]byte("bad"))
+	_ = tw.Close()
+	if err := extractTarToDir(ctx, &badTar, filepath.Join(t.TempDir(), "safe")); err == nil {
+		t.Fatalf("expected path traversal tar to be rejected")
 	}
 }

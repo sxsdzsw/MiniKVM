@@ -247,6 +247,36 @@ func (m *Manager) ApplyRemote(ev proto.ClipSyncEvent) {
 	}
 }
 
+// WriteLocalSuppressed writes content to the local clipboard and suppresses echo-back sync.
+func (m *Manager) WriteLocalSuppressed(kind proto.ClipKind, data []byte, files []string) error {
+	var hash string
+	switch kind {
+	case proto.ClipKindFiles:
+		if len(files) == 0 {
+			return nil
+		}
+		hash = HashBytes([]byte("files:" + strings.Join(files, "\n")))
+	case proto.ClipKindText, proto.ClipKindImage:
+		if len(data) == 0 {
+			return nil
+		}
+		hash = HashBytes(data)
+	default:
+		return nil
+	}
+	m.guard.MarkRemoteApplied(hash)
+	if err := WriteLocalClipboard(kind, data, files); err != nil {
+		return err
+	}
+	if seq := ClipboardSeq(); seq != 0 {
+		m.mu.Lock()
+		m.lastSeq = seq
+		m.hasSeq = true
+		m.mu.Unlock()
+	}
+	return nil
+}
+
 // PullPendingFiles downloads any lazy-transferred files over the isolated HTTP channel
 // and places their local file URLs onto the local clipboard ready for paste.
 func (m *Manager) PullPendingFiles(ctx context.Context) ([]string, error) {

@@ -19,15 +19,37 @@ import (
 )
 
 var (
-	mu       sync.Mutex
-	onOpenUI func()
-	onQuit   func()
+	mu              sync.Mutex
+	onOpenUI        func()
+	onSessionLock   func()
+	onSessionUnlock func()
+	onQuit          func()
 )
 
 //export goTrayOnOpenUI
 func goTrayOnOpenUI() {
 	mu.Lock()
 	cb := onOpenUI
+	mu.Unlock()
+	if cb != nil {
+		go cb()
+	}
+}
+
+//export goTrayOnSessionLock
+func goTrayOnSessionLock() {
+	mu.Lock()
+	cb := onSessionLock
+	mu.Unlock()
+	if cb != nil {
+		go cb()
+	}
+}
+
+//export goTrayOnSessionUnlock
+func goTrayOnSessionUnlock() {
+	mu.Lock()
+	cb := onSessionUnlock
 	mu.Unlock()
 	if cb != nil {
 		go cb()
@@ -49,6 +71,8 @@ func goTrayOnQuit() {
 func Run(ctx context.Context, opts Options) {
 	mu.Lock()
 	onOpenUI = opts.OnOpenUI
+	onSessionLock = opts.OnSessionLock
+	onSessionUnlock = opts.OnSessionUnlock
 	onQuit = opts.OnQuit
 	mu.Unlock()
 

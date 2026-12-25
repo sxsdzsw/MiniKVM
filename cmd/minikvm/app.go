@@ -14,18 +14,23 @@ import (
 
 	"minikvm/internal/clip"
 	"minikvm/internal/config"
+	"minikvm/internal/dnd"
 	"minikvm/internal/input"
 	netchan "minikvm/internal/net"
+	"minikvm/internal/proto"
 	"minikvm/internal/tray"
+	"minikvm/internal/unlock"
 	"minikvm/internal/webui"
 )
 
 const (
-	defaultLANSecret = "minikvm-lan-default"
-	uiListenAddr     = "127.0.0.1:24803"
+	defaultLANSecret     = "minikvm-lan-default"
+	uiListenAddr         = "127.0.0.1:24803"
+	currentConfigVersion = 2
 )
 
 type persistedAppConfig struct {
+	ConfigVersion  int                     `json:"config_version,omitempty"`
 	ComputerName   string                  `json:"computer_name"`
 	Mode           string                  `json:"mode"` // "server" or "client"
 	TargetServerIP string                  `json:"target_server_ip"`
@@ -34,29 +39,35 @@ type persistedAppConfig struct {
 }
 
 type miniKVMApp struct {
-	rootCtx context.Context
-	cfg     *config.Config
-	lanIP   string
+	rootCtx   context.Context
+	cfg       *config.Config
+	lanIP     string
+	unlockMgr *unlock.Manager
 
-	mu              sync.Mutex
-	computerName    string
-	mode            string
-	targetServerIP  string
-	running         bool
-	statusText      string
-	clients         []*config.ClientEndpoint
-	activeClient    *config.ClientEndpoint
-	lastFocusSwitch time.Time
-	lastLockAt      time.Time
-	settings        webui.SettingsView
-	logs            []string
+	mu                sync.Mutex
+	computerName      string
+	mode              string
+	targetServerIP    string
+	running           bool
+	statusText        string
+	clients           []*config.ClientEndpoint
+	activeClient      *config.ClientEndpoint
+	lastFocusSwitch   time.Time
+	lastLockAt        time.Time
+	lastUnlockBcastAt time.Time
+	dragProbing       bool
+	settings          webui.SettingsView
+	logs              []string
 
 	// Active service cancel + handles
 	svcCancel context.CancelFunc
 	tcpSrv    *netchan.ControlServer
+	tcpCli    *netchan.ControlClient
+	fileSrv   *netchan.FileServer
 	mouseUDP  *netchan.MouseCoalescer
 	hook      *input.MasterHook
 	clipMgr   *clip.Manager
+	dndBe     dnd.Backend
 }
 
 func newMiniKVMApp(ctx context.Context) *miniKVMApp {
@@ -82,14 +93,20 @@ func newMiniKVMApp(ctx context.Context) *miniKVMApp {
 		mode:         defaultMode,
 		statusText:   "MiniKVM 未在运行",
 		settings: webui.SettingsView{
-			SwitchDelayMs:    0,
-			InvertScroll:     true,
-			CtrlAsCmd:        false,
-			ClipboardEnabled: true,
-			ClipboardMaxMB:   10,
+			SwitchDelayMs:     0,
+			InvertScroll:      true,
+			CtrlAsCmd:         false,
+			ClipboardEnabled:  true,
+			ClipboardMaxMB:    10,
+			DragDropEnabled:   true,
+			DragDropMaxMB:     100,
+			AutoUnlockEnabled: false,
+			SyncUnlockPeers:   true,
 		},
 	}
+	app.unlockMgr = unlock.NewManager(app.addLog)
 	app.loadState()
+	app.unlockMgr.SetEnabled(app.settings.AutoUnlockEnabled)
 	return app
 }
 
@@ -137,11 +154,20 @@ func (a *miniKVMApp) loadState() {
 	if st.Settings.ClipboardMaxMB <= 0 {
 		st.Settings.ClipboardMaxMB = 10
 	}
+	if st.Settings.DragDropMaxMB <= 0 {
+		st.Settings.DragDropMaxMB = 100
+	}
+	// 兼容旧版配置迁移：首次升级到 v2 自动开启跨屏拖放与同步解锁广播。
+	if st.ConfigVersion < currentConfigVersion {
+		st.Settings.DragDropEnabled = true
+		st.Settings.SyncUnlockPeers = true
+	}
 	a.settings = st.Settings
 }
 
 func (a *miniKVMApp) saveStateLocked() {
 	st := persistedAppConfig{
+		ConfigVersion:  currentConfigVersion,
 		ComputerName:   a.computerName,
 		Mode:           a.mode,
 		TargetServerIP: a.targetServerIP,
@@ -195,6 +221,7 @@ func (a *miniKVMApp) GetStatus() webui.StatusResponse {
 		accOK = input.CheckAccessibility(false)
 	}
 	logsCopy := append([]string(nil), a.logs...)
+	unlockSt := a.unlockMgr.Status()
 	return webui.StatusResponse{
 		AppOS:           runtime.GOOS,
 		ComputerName:    a.computerName,
@@ -208,6 +235,7 @@ func (a *miniKVMApp) GetStatus() webui.StatusResponse {
 		ActiveFocus:     active,
 		Clients:         clients,
 		Settings:        a.settings,
+		Unlock:          unlockSt,
 		Logs:            logsCopy,
 	}
 }
@@ -272,16 +300,23 @@ func (a *miniKVMApp) StartService() error {
 func (a *miniKVMApp) StopService() error {
 	a.mu.Lock()
 	cancel := a.svcCancel
+	dndBe := a.dndBe
 	a.svcCancel = nil
 	a.running = false
 	a.activeClient = nil
 	a.tcpSrv = nil
+	a.tcpCli = nil
+	a.fileSrv = nil
 	a.mouseUDP = nil
 	a.hook = nil
 	a.clipMgr = nil
+	a.dndBe = nil
 	a.statusText = "MiniKVM 未在运行"
 	a.mu.Unlock()
 
+	if dndBe != nil {
+		dndBe.Stop()
+	}
 	if cancel != nil {
 		cancel()
 		a.addLog("MiniKVM 服务已停止")
@@ -354,6 +389,9 @@ func (a *miniKVMApp) UpdateSettings(sv webui.SettingsView) {
 	if sv.ClipboardMaxMB <= 0 {
 		sv.ClipboardMaxMB = 10
 	}
+	if sv.DragDropMaxMB <= 0 {
+		sv.DragDropMaxMB = 100
+	}
 	a.mu.Lock()
 	a.settings = sv
 	a.saveStateLocked()
@@ -369,8 +407,89 @@ func (a *miniKVMApp) UpdateSettings(sv webui.SettingsView) {
 		cm.SetEnabled(sv.ClipboardEnabled)
 		cm.SetMaxInlineMB(sv.ClipboardMaxMB)
 	}
-	a.addLog("设置已更新：切屏延迟=%dms, 剪贴板=%v(%dMB), 滚轮反转=%v, Ctrl->Cmd=%v",
-		sv.SwitchDelayMs, sv.ClipboardEnabled, sv.ClipboardMaxMB, sv.InvertScroll, sv.CtrlAsCmd)
+	a.unlockMgr.SetEnabled(sv.AutoUnlockEnabled)
+	a.addLog("设置已更新：切屏延迟=%dms, 剪贴板=%v(%dMB), 跨屏拖放=%v(%dMB), 自动解锁=%v, 同步解锁=%v",
+		sv.SwitchDelayMs, sv.ClipboardEnabled, sv.ClipboardMaxMB, sv.DragDropEnabled, sv.DragDropMaxMB, sv.AutoUnlockEnabled, sv.SyncUnlockPeers)
+}
+
+func (a *miniKVMApp) SaveUnlockCredential(secret string) error {
+	if err := a.unlockMgr.SaveCredential(secret); err != nil {
+		return err
+	}
+	// 保存凭据后自动启用本机自动解锁，减少二次点击。
+	a.mu.Lock()
+	a.settings.AutoUnlockEnabled = true
+	a.saveStateLocked()
+	a.mu.Unlock()
+	a.unlockMgr.SetEnabled(true)
+	return nil
+}
+
+func (a *miniKVMApp) ClearUnlockCredential() error {
+	if err := a.unlockMgr.ClearCredential(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.settings.AutoUnlockEnabled = false
+	a.saveStateLocked()
+	a.mu.Unlock()
+	a.unlockMgr.SetEnabled(false)
+	return nil
+}
+
+func (a *miniKVMApp) InstallUnlockService() error {
+	err := unlock.InstallService()
+	if err != nil {
+		a.addLog("安装 Windows 锁屏服务失败: %v", err)
+		return err
+	}
+	a.addLog("Windows 锁屏/UAC 后台服务已安装并启动 ✓")
+	return nil
+}
+
+func (a *miniKVMApp) UninstallUnlockService() error {
+	err := unlock.UninstallService()
+	if err != nil {
+		a.addLog("卸载 Windows 锁屏服务失败: %v", err)
+		return err
+	}
+	a.addLog("Windows 锁屏/UAC 后台服务已卸载")
+	return nil
+}
+
+func (a *miniKVMApp) handleLocalSessionLock() {
+	a.mu.Lock()
+	isServer := a.mode == "server" && a.running
+	a.mu.Unlock()
+	if isServer {
+		a.lockAllDevices(false, "session_lock")
+	}
+}
+
+func (a *miniKVMApp) handleLocalSessionUnlock() {
+	a.mu.Lock()
+	if !a.running || !a.settings.SyncUnlockPeers || time.Since(a.lastUnlockBcastAt) < 2*time.Second {
+		a.mu.Unlock()
+		return
+	}
+	a.lastUnlockBcastAt = time.Now()
+	srv := a.tcpSrv
+	cli := a.tcpCli
+	compName := a.computerName
+	a.mu.Unlock()
+
+	ev := proto.UnlockHintEvent{
+		OriginDeviceID: compName,
+		Reason:         "peer_unlock",
+	}
+	if srv != nil {
+		srv.BroadcastJSON("", proto.PacketUnlockHint, ev)
+		a.addLog("本机已解锁，已向所有在线客户端广播同步解锁信号")
+	} else if cli != nil {
+		if err := cli.SendJSONAsync(proto.PacketUnlockHint, ev); err == nil {
+			a.addLog("本机已解锁，已通知主控端及其他设备同步解锁")
+		}
+	}
 }
 
 func (a *miniKVMApp) ClearLogs() {

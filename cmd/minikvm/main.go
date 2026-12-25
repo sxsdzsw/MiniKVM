@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"flag"
+	"fmt"
 	"net/http"
+	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
@@ -10,7 +13,9 @@ import (
 
 	"minikvm/internal/desktop"
 	"minikvm/internal/input"
+	netchan "minikvm/internal/net"
 	"minikvm/internal/tray"
+	"minikvm/internal/unlock"
 	"minikvm/internal/webui"
 )
 
@@ -19,12 +24,49 @@ func init() {
 }
 
 func main() {
-	input.EnableDPIAwareness()
+	runWinSvc := flag.Bool("service", false, "run Windows SYSTEM lock-screen & unlock helper service")
+	runWinAgent := flag.Bool("secure-agent", false, "run Windows active-session secure desktop agent")
+	installWinSvc := flag.Bool("install-service", false, "install and start Windows helper service")
+	uninstallWinSvc := flag.Bool("uninstall-service", false, "stop and uninstall Windows helper service")
+	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if *runWinSvc {
+		if err := unlock.RunWindowsService(ctx); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if *runWinAgent {
+		if err := unlock.RunWindowsSecureAgent(ctx); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if *installWinSvc {
+		if err := unlock.InstallService(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *uninstallWinSvc {
+		if err := unlock.UninstallService(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	input.EnableDPIAwareness()
+
 	app := newMiniKVMApp(ctx)
+	go func() {
+		netchan.CleanupOldDragDirs(app.cfg.Clipboard.DownloadDir, 24*time.Hour)
+		netchan.CleanupOldDragDirs(defaultTempFilesDir(), 24*time.Hour)
+	}()
 
 	// Dedicated local UI server stays alive even when KVM service is stopped.
 	mux := http.NewServeMux()
@@ -61,14 +103,15 @@ func main() {
 	}()
 
 	tray.Run(ctx, tray.Options{
-		Title:         "MK",
-		Tooltip:       "MiniKVM — 点击打开主界面",
-		ShowSlots:     runtime.GOOS == "windows",
-		OnOpenUI:      openUI,
-		OnSwitchSlot:  app.handleSlot,
-		OnSwapEdges:   app.SwapEdges,
-		OnLockAll:     app.LockAll,
-		OnSessionLock: func() { app.lockAllDevices(false, "windows_session_lock") },
-		OnQuit:        stop,
+		Title:           "MK",
+		Tooltip:         "MiniKVM — 点击打开主界面",
+		ShowSlots:       runtime.GOOS == "windows",
+		OnOpenUI:        openUI,
+		OnSwitchSlot:    app.handleSlot,
+		OnSwapEdges:     app.SwapEdges,
+		OnLockAll:       app.LockAll,
+		OnSessionLock:   app.handleLocalSessionLock,
+		OnSessionUnlock: app.handleLocalSessionUnlock,
+		OnQuit:          stop,
 	})
 }

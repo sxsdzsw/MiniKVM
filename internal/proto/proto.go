@@ -31,7 +31,10 @@ const (
 	PacketFocusSwitch PacketType = 15 // TCP focus enter/leave notification
 	PacketReturnEdge  PacketType = 16 // TCP client -> master: cursor hit return edge
 	PacketLockScreen  PacketType = 17 // TCP master -> all clients: lock screen immediately
+	PacketUnlockHint  PacketType = 18 // TCP peer -> peer: trigger local auto-unlock (no credentials on wire)
 	PacketClipSync    PacketType = 20 // TCP clipboard text/image/file metadata
+	PacketDragEnter   PacketType = 21 // TCP source -> target: cross-screen drag handoff payload
+	PacketDragEnd     PacketType = 22 // TCP target -> source: cross-screen drag finished or canceled
 )
 
 type ModifierFlags uint16
@@ -192,6 +195,13 @@ type LockScreenEvent struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// UnlockHintEvent asks peers to run local auto-unlock if enabled and locked.
+// Credentials are never transmitted over the network.
+type UnlockHintEvent struct {
+	OriginDeviceID string `json:"origin_device_id"`
+	Reason         string `json:"reason,omitempty"`
+}
+
 type ClipKind string
 
 const (
@@ -205,6 +215,7 @@ type FileMeta struct {
 	Size        int64  `json:"size"`
 	DownloadURL string `json:"download_url"`
 	Token       string `json:"token"`
+	IsDir       bool   `json:"is_dir,omitempty"`
 }
 
 type ClipSyncEvent struct {
@@ -214,4 +225,24 @@ type ClipSyncEvent struct {
 	Compressed     bool       `json:"compressed"`
 	Data           []byte     `json:"data,omitempty"`
 	Files          []FileMeta `json:"files,omitempty"`
+}
+
+// DragEnterEvent hands off an active OS drag-and-drop session across screen edges.
+type DragEnterEvent struct {
+	DragID         string     `json:"drag_id"`
+	OriginDeviceID string     `json:"origin_device_id"`
+	MasterEdge     string     `json:"master_edge,omitempty"`
+	EntryNormY     float64    `json:"entry_norm_y"`
+	Kind           ClipKind   `json:"kind"`
+	Compressed     bool       `json:"compressed,omitempty"`
+	Data           []byte     `json:"data,omitempty"`
+	Files          []FileMeta `json:"files,omitempty"`
+	TotalSize      int64      `json:"total_size"`
+}
+
+// DragEndEvent notifies the source device that a cross-screen drag finished or was canceled.
+type DragEndEvent struct {
+	DragID    string `json:"drag_id"`
+	Completed bool   `json:"completed"`
+	Reason    string `json:"reason,omitempty"`
 }

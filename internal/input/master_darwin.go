@@ -10,6 +10,9 @@ extern int mk_master_run_tap(void);
 extern void mk_master_stop_tap(void);
 extern void mk_master_set_remote_cursor(int remote);
 extern void mk_master_warp_to_edge(int isRight, double normY);
+extern void mk_master_warp_to_edge_pos(int isRight, double normY, double *outX, double *outY);
+extern int mk_master_is_left_down(void);
+extern void mk_master_cursor_pos(double *outX, double *outY);
 extern void mk_lock_screen_now(void);
 */
 import "C"
@@ -30,6 +33,7 @@ const cornerDeadZoneMac = 6.0
 type MasterCallbacks struct {
 	OnEscapeSlot  func(slot int)
 	OnEdgeHit     func(edge string, normY float64)
+	OnDragEdgeHit func(edge string, normY, screenX, screenY float64)
 	OnLockAll     func()
 	OnLocalPaste  func()
 	OnKeyProbe    func(vk, scan uint32, down bool)
@@ -46,12 +50,13 @@ type MasterHook struct {
 	switchDelayMs atomic.Int64
 	ctrlAsCmd     atomic.Bool
 
-	mu             sync.Mutex
-	lastFlags      uint64
-	remoteHeldKeys map[uint16]proto.KeyEvent
-	edgeStartSide  string
-	edgeTimer      *time.Timer
-	cooldownUntil  time.Time
+	mu                 sync.Mutex
+	lastFlags          uint64
+	remoteHeldKeys     map[uint16]proto.KeyEvent
+	edgeStartSide      string
+	edgeTimer          *time.Timer
+	cooldownUntil      time.Time
+	dragProbeUntil     time.Time
 }
 
 var (
@@ -147,15 +152,31 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 }
 
 func (h *MasterHook) WarpToEdge(edge string, normY float64) {
+	_, _ = h.WarpToEdgePos(edge, normY)
+}
+
+func (h *MasterHook) WarpToEdgePos(edge string, normY float64) (float64, float64) {
 	h.mu.Lock()
 	h.cooldownUntil = time.Now().Add(200 * time.Millisecond)
 	h.cancelEdgeTimerLocked()
 	h.mu.Unlock()
+	var ox, oy C.double
 	if edge == "right" {
-		C.mk_master_warp_to_edge(1, C.double(normY))
+		C.mk_master_warp_to_edge_pos(1, C.double(normY), &ox, &oy)
 	} else if edge == "left" {
-		C.mk_master_warp_to_edge(0, C.double(normY))
+		C.mk_master_warp_to_edge_pos(0, C.double(normY), &ox, &oy)
 	}
+	return float64(ox), float64(oy)
+}
+
+func (h *MasterHook) IsLocalLeftButtonDown() bool {
+	return C.mk_master_is_left_down() != 0
+}
+
+func (h *MasterHook) LocalCursorPos() (float64, float64) {
+	var ox, oy C.double
+	C.mk_master_cursor_pos(&ox, &oy)
+	return float64(ox), float64(oy)
 }
 
 func (h *MasterHook) Run(ctx context.Context) error {
@@ -237,8 +258,8 @@ func goDarwinMasterEvent(
 	}
 
 	if !h.remoteActive.Load() {
-		if evType == 1 && h.cb.OnEdgeHit != nil {
-			h.checkEdge(float64(x), float64(y), int64(dx), float64(minX), float64(minY), float64(maxX), float64(maxY))
+		if evType == 1 && (h.cb.OnEdgeHit != nil || h.cb.OnDragEdgeHit != nil) {
+			h.checkEdge(float64(x), float64(y), int64(dx), int(button), float64(minX), float64(minY), float64(maxX), float64(maxY))
 		} else if evType == 4 && down != 0 && uint16(keycode) == MacKeyV && (mods&proto.ModCommand) != 0 {
 			if h.cb.OnLocalPaste != nil {
 				go h.cb.OnLocalPaste()
@@ -313,7 +334,7 @@ func goDarwinMasterEvent(
 	return 0
 }
 
-func (h *MasterHook) checkEdge(x, y float64, dx int64, minX, minY, maxX, maxY float64) {
+func (h *MasterHook) checkEdge(x, y float64, dx int64, dragBtn int, minX, minY, maxX, maxY float64) {
 	now := time.Now()
 	delay := time.Duration(h.switchDelayMs.Load()) * time.Millisecond
 
@@ -344,6 +365,25 @@ func (h *MasterHook) checkEdge(x, y float64, dx int64, minX, minY, maxX, maxY fl
 	normY := 0.5
 	if maxY > minY {
 		normY = (y - minY) / (maxY - minY)
+	}
+
+	// 按住鼠标键拖动撞边：绝不直接切屏（防止把本机应用窗口拖丢）；左键拖动时走跨屏拖拽探测。
+	if dragBtn != 0 {
+		h.cancelEdgeTimerLocked()
+		if dragBtn == 1 && h.cb.OnDragEdgeHit != nil && now.After(h.dragProbeUntil) {
+			h.dragProbeUntil = now.Add(400 * time.Millisecond)
+			cb := h.cb.OnDragEdgeHit
+			h.mu.Unlock()
+			go cb(side, normY, x, y)
+			return
+		}
+		h.mu.Unlock()
+		return
+	}
+
+	if h.cb.OnEdgeHit == nil {
+		h.mu.Unlock()
+		return
 	}
 
 	if delay <= 0 {

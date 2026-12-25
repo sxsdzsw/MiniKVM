@@ -8,7 +8,8 @@ type Options struct {
 	OnOpenUI      func()         // Open local Web Console in default browser
 	OnSwitchSlot  func(slot int) // Invoked on Master when user clicks a device slot
 	OnSwapEdges   func()         // Invoked on Master to swap left/right Mac screen edges
-	OnLockAll     func()         // Invoked when user clicks Lock All Computers
-	OnSessionLock func()         // Invoked automatically by Windows WTS_SESSION_LOCK
-	OnQuit        func()         // Invoked when user clicks Quit
+	OnLockAll       func()         // Invoked when user clicks Lock All Computers
+	OnSessionLock   func()         // Invoked automatically by Windows WTS_SESSION_LOCK / macOS screenIsLocked
+	OnSessionUnlock func()         // Invoked automatically by Windows WTS_SESSION_UNLOCK / macOS screenIsUnlocked
+	OnQuit          func()         // Invoked when user clicks Quit
 }

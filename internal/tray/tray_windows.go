@@ -48,6 +48,7 @@ const (
 	wmTrayCallback     = 0x8000 + 1
 
 	wtsSessionLock       = 0x7
+	wtsSessionUnlock     = 0x8
 	notifyForThisSession = 0
 
 	nimAdd    = 0x00000000
@@ -226,6 +227,13 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		if wParam == wtsSessionLock {
 			winTrayMu.Lock()
 			cb := winTrayOpts.OnSessionLock
+			winTrayMu.Unlock()
+			if cb != nil {
+				go cb()
+			}
+		} else if wParam == wtsSessionUnlock {
+			winTrayMu.Lock()
+			cb := winTrayOpts.OnSessionUnlock
 			winTrayMu.Unlock()
 			if cb != nil {
 				go cb()

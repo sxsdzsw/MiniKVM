@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 
 extern void goTrayOnOpenUI(void);
+extern void goTrayOnSessionLock(void);
+extern void goTrayOnSessionUnlock(void);
 extern void goTrayOnQuit(void);
 
 @interface MiniKVMTrayDelegate : NSObject
@@ -8,6 +10,8 @@ extern void goTrayOnQuit(void);
 @property (strong) NSMenuItem *statusMenuItem;
 - (void)handleOpenUI:(id)sender;
 - (void)handleQuit:(id)sender;
+- (void)handleScreenLocked:(NSNotification *)note;
+- (void)handleScreenUnlocked:(NSNotification *)note;
 @end
 
 @implementation MiniKVMTrayDelegate
@@ -17,6 +21,14 @@ extern void goTrayOnQuit(void);
 - (void)handleQuit:(id)sender {
     goTrayOnQuit();
     [NSApp terminate:nil];
+}
+- (void)handleScreenLocked:(NSNotification *)note {
+    (void)note;
+    goTrayOnSessionLock();
+}
+- (void)handleScreenUnlocked:(NSNotification *)note {
+    (void)note;
+    goTrayOnSessionUnlock();
 }
 @end
 
@@ -129,6 +141,11 @@ void mk_tray_run(const char* title, const char* statusText) {
         item.menu = menu;
         gTrayDelegate.statusItem = item;
         gTrayDelegate.statusMenuItem = statusItem;
+
+        // 监听 macOS 锁屏与解锁通知，支撑跨设备同步锁屏与同步解锁。
+        NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+        [dnc addObserver:gTrayDelegate selector:@selector(handleScreenLocked:) name:@"com.apple.screenIsLocked" object:nil];
+        [dnc addObserver:gTrayDelegate selector:@selector(handleScreenUnlocked:) name:@"com.apple.screenIsUnlocked" object:nil];
 
         [NSApp run];
     }

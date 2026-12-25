@@ -8,6 +8,7 @@ import (
 	"unsafe"
 
 	"minikvm/internal/proto"
+	"minikvm/internal/unlock"
 )
 
 var (
@@ -92,10 +93,12 @@ type ClientInjector struct {
 	vHeight    int32
 	hasBounds  bool
 
-	savedX       int32
-	savedY       int32
-	hasSavedPos  bool
-	onReturnEdge func(normY float64)
+	savedX           int32
+	savedY           int32
+	hasSavedPos      bool
+	onReturnEdge     func(normY float64)
+	onDragReturnEdge func(normY, screenX, screenY float64)
+	dragProbeUntil   time.Time
 }
 
 func NewClientInjector() *ClientInjector {
@@ -153,6 +156,53 @@ func (c *ClientInjector) SetOnReturnEdge(fn func(normY float64)) {
 	c.mu.Lock()
 	c.onReturnEdge = fn
 	c.mu.Unlock()
+}
+
+func (c *ClientInjector) SetOnDragReturnEdge(fn func(normY, screenX, screenY float64)) {
+	c.mu.Lock()
+	c.onDragReturnEdge = fn
+	c.mu.Unlock()
+}
+
+func (c *ClientInjector) SetDragButtonActive(active bool) {
+	c.mu.Lock()
+	if active {
+		c.activeButton = 1
+	} else if c.activeButton == 1 {
+		c.activeButton = 0
+	}
+	c.mu.Unlock()
+}
+
+func (c *ClientInjector) CurrentCursorPos() (float64, float64) {
+	c.mu.Lock()
+	if c.hasCurPos {
+		x, y := float64(c.curX), float64(c.curY)
+		c.mu.Unlock()
+		return x, y
+	}
+	c.mu.Unlock()
+	var cur point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+	return float64(cur.X), float64(cur.Y)
+}
+
+func (c *ClientInjector) LeaveForDragHandoff() {
+	c.mu.Lock()
+	hasBounds := c.hasBounds
+	vRight, vBottom := c.vRight, c.vBottom
+	held := c.drainHeldKeysLocked()
+	c.focused = false
+	c.activeButton = 0
+	c.returnEdge = 0
+	c.hasCurPos = false
+	c.mu.Unlock()
+
+	releaseWinClientInputs(held, 1)
+	if !hasBounds {
+		_, _, vRight, vBottom, _ = winVirtualBounds()
+	}
+	procSetCursorPos.Call(uintptr(vRight), uintptr(vBottom))
 }
 
 func winVirtualBounds() (vLeft, vTop, vRight, vBottom, vHeight int32) {
@@ -245,6 +295,10 @@ func (c *ClientInjector) OnFocusLeave() {
 	vRight, vBottom := c.vRight, c.vBottom
 	prevBtn := c.activeButton
 	held := c.drainHeldKeysLocked()
+	if !wasFocused && len(held) == 0 && prevBtn == 0 {
+		c.mu.Unlock()
+		return
+	}
 	if wasFocused && hasPos {
 		c.savedX = cx
 		c.savedY = cy
@@ -257,8 +311,11 @@ func (c *ClientInjector) OnFocusLeave() {
 	c.mu.Unlock()
 
 	releaseWinClientInputs(held, prevBtn)
+	if !wasFocused {
+		return
+	}
 
-	if wasFocused && !hasPos {
+	if !hasPos {
 		var cur point
 		procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
 		c.mu.Lock()
@@ -347,6 +404,23 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 			}
 			return
 		}
+	} else if allowRet && !inCorner && btn == 1 {
+		if (retEdge == 2 && nx >= vRight && dx > 0) || (retEdge == 1 && nx <= vLeft && dx < 0) {
+			dragCb := c.onDragReturnEdge
+			if dragCb != nil && now.After(c.dragProbeUntil) {
+				c.dragProbeUntil = now.Add(400 * time.Millisecond)
+				probeX := nx
+				if probeX < vLeft {
+					probeX = vLeft
+				}
+				if probeX > vRight {
+					probeX = vRight
+				}
+				c.mu.Unlock()
+				go dragCb(normY, float64(probeX), float64(ny))
+				return
+			}
+		}
 	}
 
 	if nx < vLeft {
@@ -360,6 +434,30 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 	c.lastMoveAt = now
 	c.mu.Unlock()
 
+	// 若 Windows 正处于锁屏或 UAC 安全桌面且已安装 SYSTEM 后台服务，自动转发至安全桌面注入。
+	if unlock.TryForwardSecureInput(unlock.SecureInputMsg{Op: "mouse_move", DX: int32(dx), DY: int32(dy)}) {
+		return
+	}
+
+	if btn != 0 {
+		// 拖拽期间使用绝对坐标 SendInput 驱动 OLE DoDragDrop 图标与 DragOver 实时刷新。
+		vW := vRight - vLeft
+		vH := vBottom - vTop
+		if vW > 0 && vH > 0 {
+			absX := int32(float64(nx-vLeft) * 65535.0 / float64(vW))
+			absY := int32(float64(ny-vTop) * 65535.0 / float64(vH))
+			in := winMouseInput{
+				Type: inputMouse,
+				Mi: mouseInput{
+					Dx:      absX,
+					Dy:      absY,
+					DwFlags: mouseEventfMove | mouseEventfAbsolute | mouseEventfVirtualDesk,
+				},
+			}
+			procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+			return
+		}
+	}
 	procSetCursorPos.Call(uintptr(nx), uintptr(ny))
 }
 
@@ -375,6 +473,10 @@ func (c *ClientInjector) MouseButton(ev proto.MouseButtonEvent) {
 		c.activeButton = 0
 	}
 	c.mu.Unlock()
+
+	if unlock.TryForwardSecureInput(unlock.SecureInputMsg{Op: "mouse_btn", Button: uint8(ev.Button), Down: ev.Down}) {
+		return
+	}
 
 	var flag uint32
 	switch ev.Button {
@@ -407,6 +509,9 @@ func (c *ClientInjector) MouseButton(ev proto.MouseButtonEvent) {
 }
 
 func (c *ClientInjector) MouseWheel(ev proto.MouseWheelEvent) {
+	if unlock.TryForwardSecureInput(unlock.SecureInputMsg{Op: "mouse_wheel", DX: ev.DX, DY: ev.DY}) {
+		return
+	}
 	if ev.DY != 0 {
 		in := winMouseInput{
 			Type: inputMouse,
@@ -448,6 +553,9 @@ func (c *ClientInjector) KeyEvent(ev proto.KeyEvent) {
 		delete(c.heldKeys, uint16(vk))
 	}
 	c.mu.Unlock()
+	if unlock.TryForwardSecureInput(unlock.SecureInputMsg{Op: "key", VK: uint16(vk), Down: ev.Down}) {
+		return
+	}
 	sendWinVK(uint16(vk), ev.Down)
 }
 

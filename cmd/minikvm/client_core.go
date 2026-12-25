@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"sync/atomic"
 
 	"minikvm/internal/clip"
+	"minikvm/internal/dnd"
 	"minikvm/internal/input"
 	netchan "minikvm/internal/net"
 	"minikvm/internal/proto"
@@ -51,18 +53,31 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 	tcpClient.OnError = func(err error) {
 		injector.OnFocusLeave()
 		a.mu.Lock()
+		dndBe := a.dndBe
 		if a.running {
 			a.statusText = fmt.Sprintf("连接 %s 失败，正在自动重试...", masterTCP)
 		}
 		a.mu.Unlock()
+		if dndBe != nil {
+			dndBe.CancelTargetDrag()
+		}
 		a.addLog("连接服务器 %s 失败: %v（2秒后重试）", masterTCP, err)
+	}
+
+	fileSrv := netchan.NewFileServer(httpListen, publicHTTPHost, a.cfg.Network.FileRateLimitMBps)
+	dndBe := dnd.NewBackend()
+	if err := dndBe.Start(ctx); err != nil {
+		a.addLog("初始化跨屏拖放组件失败（仅影响拖放，不影响键鼠）: %v", err)
+		dndBe = nil
 	}
 
 	injector.SetOnReturnEdge(func(normY float64) {
 		_ = tcpClient.SendJSONAsync(proto.PacketReturnEdge, proto.ReturnEdgeEvent{NormY: normY})
 	})
+	injector.SetOnDragReturnEdge(func(normY, screenX, screenY float64) {
+		a.handleClientDragReturnEdge(normY, screenX, screenY, injector, fileSrv, tcpClient)
+	})
 
-	fileSrv := netchan.NewFileServer(httpListen, publicHTTPHost, a.cfg.Network.FileRateLimitMBps)
 	clipMgr := clip.NewManager(
 		compName,
 		sv.ClipboardMaxMB,
@@ -79,7 +94,11 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 
 	a.mu.Lock()
 	a.svcCancel = cancel
+	a.tcpSrv = nil
+	a.tcpCli = tcpClient
+	a.fileSrv = fileSrv
 	a.clipMgr = clipMgr
+	a.dndBe = dndBe
 	a.running = true
 	a.statusText = fmt.Sprintf("MiniKVM 客户端正在运行 (连接到 %s)", masterIP)
 	a.mu.Unlock()
@@ -111,12 +130,16 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 		}
 	}()
 
+	var dragReleasedFlag atomic.Bool
 	go func() {
 		tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
 			switch ptype {
 			case proto.PacketMouseButton:
 				var ev proto.MouseButtonEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {
+					if ev.Button == proto.MouseLeft && !ev.Down {
+						dragReleasedFlag.Store(true)
+					}
 					injector.MouseButton(ev)
 				}
 			case proto.PacketMouseWheel:
@@ -158,6 +181,10 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 						}
 						injector.OnFocusEnter(ev.MasterEdge, ev.EntryNormY, ev.ViaHotkey)
 						tray.SetStatus("MK*", fmt.Sprintf("MiniKVM (%s -> %s) — 控制中", compName, masterIP))
+						// 鼠标切入本机时若本机正处于锁屏且已开启自动解锁，异步触发唤醒解锁。
+						go func() {
+							_ = a.unlockMgr.TriggerAutoUnlock("focus_enter")
+						}()
 					} else {
 						injector.OnFocusLeave()
 						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s -> %s) — 待命", compName, masterIP))
@@ -167,6 +194,23 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 				a.addLog("收到主控端同步锁屏指令，立即锁屏")
 				injector.OnFocusLeave()
 				injector.LockScreen()
+			case proto.PacketUnlockHint:
+				var ev proto.UnlockHintEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					go func(reason string) {
+						_ = a.unlockMgr.TriggerAutoUnlock(reason)
+					}(ev.Reason)
+				}
+			case proto.PacketDragEnter:
+				var ev proto.DragEnterEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					go a.handleClientDragEnter(ctx, ev, injector, tcpClient, clipMgr, &dragReleasedFlag)
+				}
+			case proto.PacketDragEnd:
+				var ev proto.DragEndEvent
+				if err := json.Unmarshal(payload, &ev); err == nil && !ev.Completed && ev.Reason != "" {
+					a.addLog("主控端拖放反馈: %s", ev.Reason)
+				}
 			case proto.PacketClipSync:
 				var ev proto.ClipSyncEvent
 				if err := json.Unmarshal(payload, &ev); err == nil {

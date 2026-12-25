@@ -133,6 +133,7 @@ type msg struct {
 type MasterCallbacks struct {
 	OnEscapeSlot  func(slot int)
 	OnEdgeHit     func(edge string, normY float64)
+	OnDragEdgeHit func(edge string, normY, screenX, screenY float64)
 	OnLockAll     func()
 	OnLocalPaste  func()
 	OnKeyProbe    func(vk, scan uint32, down bool)
@@ -173,9 +174,10 @@ type MasterHook struct {
 	vHeight       int32
 	lastX         int32
 	hasLastX      bool
-	edgeStartSide string
-	edgeTimer     *time.Timer
-	cooldownUntil time.Time
+	edgeStartSide  string
+	edgeTimer      *time.Timer
+	cooldownUntil  time.Time
+	dragProbeUntil time.Time
 }
 
 var activeMasterHook *MasterHook
@@ -371,6 +373,10 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 }
 
 func (h *MasterHook) WarpToEdge(edge string, normY float64) {
+	_, _ = h.WarpToEdgePos(edge, normY)
+}
+
+func (h *MasterHook) WarpToEdgePos(edge string, normY float64) (float64, float64) {
 	h.refreshScreenMetrics()
 	if normY < 0 {
 		normY = 0
@@ -400,6 +406,18 @@ func (h *MasterHook) WarpToEdge(edge string, normY float64) {
 	h.mu.Unlock()
 
 	procSetCursorPos.Call(uintptr(x), uintptr(y))
+	return float64(x), float64(y)
+}
+
+func (h *MasterHook) IsLocalLeftButtonDown() bool {
+	ret, _, _ := procGetAsyncKeyState.Call(0x01) // VK_LBUTTON
+	return (ret & 0x8000) != 0
+}
+
+func (h *MasterHook) LocalCursorPos() (float64, float64) {
+	var cur point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
+	return float64(cur.X), float64(cur.Y)
 }
 
 func (h *MasterHook) Run(ctx context.Context) error {
@@ -667,7 +685,7 @@ func mouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 	}
 
 	if !h.remoteActive.Load() {
-		if wParam == wmMouseMove && h.cb.OnEdgeHit != nil {
+		if wParam == wmMouseMove && (h.cb.OnEdgeHit != nil || h.cb.OnDragEdgeHit != nil) {
 			h.checkEdgeTrigger(info.Pt.X, info.Pt.Y)
 		}
 		ret, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
@@ -794,6 +812,28 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 		if normY > 1 {
 			normY = 1
 		}
+	}
+
+	// 按住鼠标左键拖动撞边时，绝不直接切屏（防止把软件窗口拖丢），改为触发跨屏拖拽探测。
+	lBtnState, _, _ := procGetAsyncKeyState.Call(0x01) // VK_LBUTTON
+	if (lBtnState & 0x8000) != 0 {
+		h.cancelEdgeTimerLocked()
+		if h.cb.OnDragEdgeHit != nil && now.After(h.dragProbeUntil) {
+			h.dragProbeUntil = now.Add(400 * time.Millisecond)
+			cb := h.cb.OnDragEdgeHit
+			probeX := float64(clampedX)
+			probeY := float64(y)
+			h.mu.Unlock()
+			go cb(side, normY, probeX, probeY)
+			return
+		}
+		h.mu.Unlock()
+		return
+	}
+
+	if h.cb.OnEdgeHit == nil {
+		h.mu.Unlock()
+		return
 	}
 
 	// Instant switching (delay == 0): trigger immediately.

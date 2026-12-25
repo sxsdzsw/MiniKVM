@@ -3,6 +3,8 @@ package webui
 import (
 	"encoding/json"
 	"net/http"
+
+	"minikvm/internal/unlock"
 )
 
 type ClientView struct {
@@ -15,27 +17,32 @@ type ClientView struct {
 }
 
 type SettingsView struct {
-	SwitchDelayMs    int  `json:"switch_delay_ms"`
-	InvertScroll     bool `json:"invert_scroll"`
-	CtrlAsCmd        bool `json:"ctrl_as_cmd"`
-	ClipboardEnabled bool `json:"clipboard_enabled"`
-	ClipboardMaxMB   int  `json:"clipboard_max_mb"`
+	SwitchDelayMs     int  `json:"switch_delay_ms"`
+	InvertScroll      bool `json:"invert_scroll"`
+	CtrlAsCmd         bool `json:"ctrl_as_cmd"`
+	ClipboardEnabled  bool `json:"clipboard_enabled"`
+	ClipboardMaxMB    int  `json:"clipboard_max_mb"`
+	DragDropEnabled   bool `json:"drag_drop_enabled"`
+	DragDropMaxMB     int  `json:"drag_drop_max_mb"`
+	AutoUnlockEnabled bool `json:"auto_unlock_enabled"`
+	SyncUnlockPeers   bool `json:"sync_unlock_peers"`
 }
 
 type StatusResponse struct {
-	AppOS             string       `json:"app_os"` // "windows" or "darwin"
-	ComputerName      string       `json:"computer_name"`
-	Mode              string       `json:"mode"` // "server" or "client"
-	Running           bool         `json:"running"`
-	StatusText        string       `json:"status_text"`
-	MasterIP          string       `json:"master_ip"`
-	TargetServerIP    string       `json:"target_server_ip"`
-	AccessibilityOK   bool         `json:"accessibility_ok"`
-	HTTPPort          int          `json:"http_port"`
-	ActiveFocus       string       `json:"active_focus"` // "windows" or client ID
-	Clients           []ClientView `json:"clients"`
-	Settings          SettingsView `json:"settings"`
-	Logs              []string     `json:"logs"`
+	AppOS           string        `json:"app_os"` // "windows" or "darwin"
+	ComputerName    string        `json:"computer_name"`
+	Mode            string        `json:"mode"` // "server" or "client"
+	Running         bool          `json:"running"`
+	StatusText      string        `json:"status_text"`
+	MasterIP        string        `json:"master_ip"`
+	TargetServerIP  string        `json:"target_server_ip"`
+	AccessibilityOK bool          `json:"accessibility_ok"`
+	HTTPPort        int           `json:"http_port"`
+	ActiveFocus     string        `json:"active_focus"` // "windows" or client ID
+	Clients         []ClientView  `json:"clients"`
+	Settings        SettingsView  `json:"settings"`
+	Unlock          unlock.Status `json:"unlock"`
+	Logs            []string      `json:"logs"`
 }
 
 type Controller interface {
@@ -49,6 +56,10 @@ type Controller interface {
 	SwapEdges()
 	ResetLayout()
 	UpdateSettings(s SettingsView)
+	SaveUnlockCredential(secret string) error
+	ClearUnlockCredential() error
+	InstallUnlockService() error
+	UninstallUnlockService() error
 	FocusDevice(deviceID string)
 	LockAll()
 	ClearLogs()
@@ -233,6 +244,56 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 			return
 		}
 		ctrl.ClearLogs()
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/unlock/credential", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			var req struct {
+				Secret string `json:"secret"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if err := ctrl.SaveUnlockCredential(req.Secret); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, ctrl.GetStatus())
+		case http.MethodDelete:
+			if err := ctrl.ClearUnlockCredential(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, ctrl.GetStatus())
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/unlock/service/install", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := ctrl.InstallUnlockService(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/unlock/service/uninstall", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := ctrl.UninstallUnlockService(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		writeJSON(w, ctrl.GetStatus())
 	})
 }
@@ -470,6 +531,14 @@ const indexHTML = `<!doctype html>
     width: 74px; height: 24px; padding: 0 6px; border-radius: 4px;
     border: 1px solid #c6c8ce; background: #fff; text-align: right; font-size: 12px;
   }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 500; background: #d4d7de; color: #374151;
+  }
+  .badge.ok { background: #dcfce7; color: #166534; }
+  .badge.warn { background: #fef3c7; color: #92400e; }
+  .sub-hint { font-size: 11.5px; color: #52525b; line-height: 1.45; }
+  .cred-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
   .modal-footer {
     display: flex; align-items: center; justify-content: space-between;
@@ -529,6 +598,7 @@ const indexHTML = `<!doctype html>
       <div class="action-left">
         <span>连接到:</span>
         <input class="text-input" id="targetServerIP" placeholder="192.168.x.x" />
+        <button class="btn" onclick="openConfigModal('dndunlock')">⚙ 拖放与解锁</button>
       </div>
       <div class="action-right">
         <button class="btn primary" id="btnClientToggle" onclick="toggleClientConnect()">连接</button>
@@ -573,6 +643,7 @@ const indexHTML = `<!doctype html>
     <div class="seg-wrap">
       <div class="segmented">
         <button class="seg-btn active" id="seg-computers" onclick="switchModalTab('computers')">计算机</button>
+        <button class="seg-btn" id="seg-dndunlock" onclick="switchModalTab('dndunlock')">拖放与解锁</button>
         <button class="seg-btn" id="seg-hotkeys" onclick="switchModalTab('hotkeys')">快捷键</button>
         <button class="seg-btn" id="seg-advanced" onclick="switchModalTab('advanced')">高级</button>
       </div>
@@ -597,7 +668,55 @@ const indexHTML = `<!doctype html>
         <div class="unassigned-strip" id="unassignedStrip"></div>
       </div>
 
-      <!-- Tab 2: 快捷键 -->
+      <!-- Tab 2: 拖放与解锁 -->
+      <div class="tab-pane" id="mpane-dndunlock">
+        <div class="group-label">跨屏拖放复制（文件 / 文件夹 / 图片 / 文本）</div>
+        <div class="group-box">
+          <div class="chk-row">
+            <label class="chk-left"><input type="checkbox" id="chkDragDropEnabled" /><span>启用跨屏无缝拖放（按住左键拖过边缘自动接力到对端）</span></label>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span>直拖上限:</span>
+              <input type="number" class="num-in" id="inDragDropMaxMB" min="10" max="2048" value="100" />
+              <span>MB</span>
+            </div>
+          </div>
+          <div class="sub-hint">超过直拖上限的大文件将自动经后台 HTTP 通道下载到对端并写入剪贴板，避免阻塞手势；拖动软件标题栏撞边不会误切屏。</div>
+        </div>
+
+        <div class="group-label">自动解锁本机 &amp; 同步解锁</div>
+        <div class="group-box">
+          <div class="chk-row">
+            <label class="chk-left"><input type="checkbox" id="chkAutoUnlockEnabled" /><span>允许已连接对端触发本机自动解锁（滑屏进入锁屏或对端解锁时）</span></label>
+            <span class="badge" id="unlockCredBadge">未保存凭据</span>
+          </div>
+          <div class="chk-row">
+            <label class="chk-left"><input type="checkbox" id="chkSyncUnlockPeers" /><span>本机解锁时，同步唤醒并解锁所有已连接电脑</span></label>
+          </div>
+          <div class="cred-row">
+            <input type="password" class="text-input" id="inUnlockSecret" style="width:210px;" placeholder="输入本机登录密码 / PIN" autocomplete="off" />
+            <button class="btn primary" type="button" onclick="saveUnlockCred()">加密保存</button>
+            <button class="btn" type="button" onclick="clearUnlockCred()">清除</button>
+          </div>
+          <div class="sub-hint" id="unlockHintText">凭据仅通过系统钥匙串 / Windows DPAPI 加密保存在本机，绝不经过网络传输。</div>
+          <div id="unlockErrLine" class="sub-hint" style="color:#dc3545;display:none;"></div>
+        </div>
+
+        <div id="winServiceSection" style="display:none;">
+          <div class="group-label">Windows 锁屏 / UAC 安全桌面服务（推荐在被控 Windows 上安装）</div>
+          <div class="group-box">
+            <div class="chk-row">
+              <span>后台服务状态：<span class="badge" id="winSvcBadge">未安装</span></span>
+              <div style="display:flex;gap:8px;">
+                <button class="btn primary" type="button" id="btnInstallSvc" onclick="installWinSvc()">安装并启动服务</button>
+                <button class="btn" type="button" id="btnUninstallSvc" onclick="uninstallWinSvc()">卸载服务</button>
+              </div>
+            </div>
+            <div class="sub-hint">安装一次性 SYSTEM 后台服务后，Mac 主控端可直接操作 Windows 锁屏界面与 UAC 弹窗，并自动输入上方保存的 PIN / 密码解锁（支持 Windows Hello PIN）。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: 快捷键 -->
       <div class="tab-pane" id="mpane-hotkeys">
         <div class="sc-cols">
           <div style="display:flex;flex-direction:column;">
@@ -765,9 +884,16 @@ async function lockAll() {
   await fetch('/api/lock-all', { method: 'POST' });
 }
 
-function openConfigModal() {
+function openConfigModal(initialTab) {
   syncModalSettings();
   document.getElementById('configModal').classList.add('open');
+  if (initialTab) {
+    switchModalTab(initialTab);
+  } else if (state && state.mode === 'client') {
+    switchModalTab('dndunlock');
+  } else {
+    switchModalTab('computers');
+  }
 }
 function closeConfigModal() {
   document.getElementById('configModal').classList.remove('open');
@@ -791,10 +917,110 @@ function syncModalSettings() {
   document.getElementById('inClipMaxMB').value = s.clipboard_max_mb || 10;
   document.getElementById('chkInvertScroll').checked = s.invert_scroll;
   document.getElementById('chkCtrlAsCmd').checked = s.ctrl_as_cmd;
+  document.getElementById('chkDragDropEnabled').checked = s.drag_drop_enabled !== false;
+  document.getElementById('inDragDropMaxMB').value = s.drag_drop_max_mb || 100;
+  document.getElementById('chkAutoUnlockEnabled').checked = !!s.auto_unlock_enabled;
+  document.getElementById('chkSyncUnlockPeers').checked = s.sync_unlock_peers !== false;
   const waitOn = s.switch_delay_ms > 0;
   document.getElementById('chkWaitSwitch').checked = waitOn;
   document.getElementById('inSwitchDelay').value = waitOn ? s.switch_delay_ms : 120;
   document.getElementById('inSwitchDelay').disabled = !waitOn;
+  renderUnlockStatus(state);
+}
+
+function renderUnlockStatus(s) {
+  if (!s) return;
+  const u = s.unlock || {};
+  const isWin = s.app_os === 'windows';
+  const credBadge = document.getElementById('unlockCredBadge');
+  credBadge.textContent = u.has_credential ? (isWin ? '已加密保存 (DPAPI)' : '已加密保存 (钥匙串)') : '未保存凭据';
+  credBadge.className = 'badge ' + (u.has_credential ? 'ok' : '');
+
+  const secretIn = document.getElementById('inUnlockSecret');
+  secretIn.placeholder = isWin ? '输入 Windows 登录 PIN 或密码' : '输入 macOS 登录密码';
+
+  const errEl = document.getElementById('unlockErrLine');
+  if (u.last_error) {
+    errEl.textContent = '上次解锁提示：' + u.last_error;
+    errEl.style.display = 'block';
+  } else {
+    errEl.style.display = 'none';
+  }
+
+  const svcSec = document.getElementById('winServiceSection');
+  svcSec.style.display = isWin ? 'block' : 'none';
+  if (isWin) {
+    const sb = document.getElementById('winSvcBadge');
+    if (u.service_running) {
+      sb.textContent = u.secure_desktop_ok ? '运行中 ✓' : '已启动';
+      sb.className = 'badge ok';
+    } else if (u.service_installed) {
+      sb.textContent = '已安装（未运行）';
+      sb.className = 'badge warn';
+    } else {
+      sb.textContent = '未安装';
+      sb.className = 'badge';
+    }
+  }
+}
+
+async function saveUnlockCred() {
+  const el = document.getElementById('inUnlockSecret');
+  const secret = el.value;
+  if (!secret || secret.trim() === '') {
+    toast('请先输入本机登录密码或 PIN');
+    return;
+  }
+  const res = await fetch('/api/unlock/credential', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ secret })
+  });
+  el.value = '';
+  if (!res.ok) {
+    toast('保存失败: ' + await res.text());
+    return;
+  }
+  const next = await res.json();
+  render(next);
+  syncModalSettings();
+  toast('已加密保存并启用本机自动解锁');
+}
+
+async function clearUnlockCred() {
+  const res = await fetch('/api/unlock/credential', { method: 'DELETE' });
+  if (!res.ok) {
+    toast('清除失败: ' + await res.text());
+    return;
+  }
+  const next = await res.json();
+  render(next);
+  syncModalSettings();
+  toast('已清除本机解锁凭据');
+}
+
+async function installWinSvc() {
+  toast('正在安装并启动 Windows 锁屏服务（如弹 UAC 请点允许）...');
+  const res = await fetch('/api/unlock/service/install', { method: 'POST' });
+  if (!res.ok) {
+    toast('安装失败: ' + await res.text());
+    return;
+  }
+  const next = await res.json();
+  render(next);
+  syncModalSettings();
+  toast('Windows 锁屏/解锁服务已启动 ✓');
+}
+
+async function uninstallWinSvc() {
+  const res = await fetch('/api/unlock/service/uninstall', { method: 'POST' });
+  if (!res.ok) {
+    toast('卸载失败: ' + await res.text());
+    return;
+  }
+  const next = await res.json();
+  render(next);
+  syncModalSettings();
+  toast('已卸载 Windows 后台服务');
 }
 
 async function saveModalAndClose() {
@@ -805,7 +1031,11 @@ async function saveModalAndClose() {
     invert_scroll: document.getElementById('chkInvertScroll').checked,
     ctrl_as_cmd: document.getElementById('chkCtrlAsCmd').checked,
     clipboard_enabled: document.getElementById('chkClipEnabled').checked,
-    clipboard_max_mb: Math.max(1, parseInt(document.getElementById('inClipMaxMB').value || '10', 10))
+    clipboard_max_mb: Math.max(1, parseInt(document.getElementById('inClipMaxMB').value || '10', 10)),
+    drag_drop_enabled: document.getElementById('chkDragDropEnabled').checked,
+    drag_drop_max_mb: Math.max(10, parseInt(document.getElementById('inDragDropMaxMB').value || '100', 10)),
+    auto_unlock_enabled: document.getElementById('chkAutoUnlockEnabled').checked,
+    sync_unlock_peers: document.getElementById('chkSyncUnlockPeers').checked
   };
   await fetch('/api/settings', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -938,6 +1168,7 @@ function render(s) {
   }
 
   renderGrid5x3(s);
+  renderUnlockStatus(s);
   if (!settingsSynced) {
     syncModalSettings();
     settingsSynced = true;

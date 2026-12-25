@@ -11,6 +11,7 @@ import (
 
 	"minikvm/internal/clip"
 	"minikvm/internal/config"
+	"minikvm/internal/dnd"
 	"minikvm/internal/input"
 	netchan "minikvm/internal/net"
 	"minikvm/internal/proto"
@@ -49,6 +50,12 @@ func (a *miniKVMApp) startServerCore() error {
 	)
 	clipMgr.SetEnabled(sv.ClipboardEnabled)
 
+	dndBe := dnd.NewBackend()
+	if err := dndBe.Start(ctx); err != nil {
+		a.addLog("初始化跨屏拖放组件失败（仅影响拖放，不影响键鼠）: %v", err)
+		dndBe = nil
+	}
+
 	hook := input.NewMasterHook(sv.CtrlAsCmd, input.MasterCallbacks{
 		OnEscapeSlot: a.handleSlot,
 		OnEdgeHit: func(edge string, normY float64) {
@@ -56,6 +63,7 @@ func (a *miniKVMApp) startServerCore() error {
 				a.switchToClient(ep, edge, normY, false)
 			}
 		},
+		OnDragEdgeHit: a.handleMasterDragEdgeHit,
 		OnLockAll: func() {
 			a.lockAllDevices(false, "lock_hotkey")
 		},
@@ -107,9 +115,12 @@ func (a *miniKVMApp) startServerCore() error {
 	a.mu.Lock()
 	a.svcCancel = cancel
 	a.tcpSrv = tcpSrv
+	a.tcpCli = nil
+	a.fileSrv = fileSrv
 	a.mouseUDP = mouseUDP
 	a.hook = hook
 	a.clipMgr = clipMgr
+	a.dndBe = dndBe
 	a.running = true
 	a.statusText = fmt.Sprintf("MiniKVM 服务器正在运行 (%s)", a.lanIP)
 	a.mu.Unlock()
@@ -156,6 +167,25 @@ func (a *miniKVMApp) startServerCore() error {
 					case clipApplyCh <- ev:
 					default:
 					}
+				}
+			case proto.PacketDragEnter:
+				var ev proto.DragEnterEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					go a.handleServerDragEnterFromClient(ctx, peer, ev)
+				}
+			case proto.PacketDragEnd:
+				var ev proto.DragEndEvent
+				if err := json.Unmarshal(payload, &ev); err == nil && !ev.Completed && ev.Reason != "" {
+					a.addLog("对端拖放反馈: %s", ev.Reason)
+				}
+			case proto.PacketUnlockHint:
+				var ev proto.UnlockHintEvent
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					// 客户端解锁时，尝试解锁本机并转发给其他在线客户端。
+					tcpSrv.BroadcastJSON(peer.DeviceID, proto.PacketUnlockHint, ev)
+					go func(reason string) {
+						_ = a.unlockMgr.TriggerAutoUnlock(reason)
+					}(ev.Reason)
 				}
 			}
 		})
@@ -231,9 +261,13 @@ func (a *miniKVMApp) registerPeer(peer *netchan.ControlPeer) {
 func (a *miniKVMApp) handleDisconnect(peer *netchan.ControlPeer) {
 	a.mu.Lock()
 	wasFocused := a.activeClient != nil && a.activeClient.ID == peer.DeviceID
+	dndBe := a.dndBe
 	a.mu.Unlock()
 	a.addLog("客户端 %q 已断开连接", peer.DeviceID)
 	if wasFocused {
+		if dndBe != nil {
+			dndBe.CancelTargetDrag()
+		}
 		a.switchToWindows("", 0.5)
 	}
 }
@@ -283,6 +317,10 @@ func (a *miniKVMApp) activePeer() (*netchan.ControlPeer, bool) {
 }
 
 func (a *miniKVMApp) switchToWindows(returnFromEdge string, normY float64) {
+	_, _ = a.switchToLocalForDrag(returnFromEdge, normY)
+}
+
+func (a *miniKVMApp) switchToLocalForDrag(returnFromEdge string, normY float64) (float64, float64) {
 	a.mu.Lock()
 	hadClient := a.activeClient != nil
 	hook := a.hook
@@ -305,9 +343,10 @@ func (a *miniKVMApp) switchToWindows(returnFromEdge string, normY float64) {
 	if mouseUDP != nil {
 		mouseUDP.SetTarget(nil)
 	}
+	var entryX, entryY float64
 	if hook != nil {
 		if returnFromEdge == "left" || returnFromEdge == "right" {
-			hook.WarpToEdge(returnFromEdge, normY)
+			entryX, entryY = hook.WarpToEdgePos(returnFromEdge, normY)
 		}
 		hook.SetRemoteActive(false)
 	}
@@ -321,6 +360,7 @@ func (a *miniKVMApp) switchToWindows(returnFromEdge string, normY float64) {
 		}
 		a.addLog("焦点切回本机 (来自 %s)", prev.Name)
 	}
+	return entryX, entryY
 }
 
 func (a *miniKVMApp) switchToClient(ep *config.ClientEndpoint, masterEdge string, normY float64, viaHotkey bool) {

@@ -245,10 +245,12 @@ type ClientInjector struct {
 	lastClickY     float64
 	lastClickCount int
 
-	savedX       float64
-	savedY       float64
-	hasSavedPos  bool
-	onReturnEdge func(normY float64)
+	savedX           float64
+	savedY           float64
+	hasSavedPos      bool
+	onReturnEdge     func(normY float64)
+	onDragReturnEdge func(normY, screenX, screenY float64)
+	dragProbeUntil   time.Time
 }
 
 func NewClientInjector() *ClientInjector {
@@ -269,6 +271,64 @@ func (c *ClientInjector) SetOnReturnEdge(fn func(normY float64)) {
 	c.mu.Lock()
 	c.onReturnEdge = fn
 	c.mu.Unlock()
+}
+
+func (c *ClientInjector) SetOnDragReturnEdge(fn func(normY, screenX, screenY float64)) {
+	c.mu.Lock()
+	c.onDragReturnEdge = fn
+	c.mu.Unlock()
+}
+
+// SetDragButtonActive marks the left mouse button as held while a target-side native drag session is running.
+func (c *ClientInjector) SetDragButtonActive(active bool) {
+	c.mu.Lock()
+	if active {
+		c.activeButton = 1
+		c.dragStarted = true
+		c.nextEventNum++
+		if c.nextEventNum <= 0 {
+			c.nextEventNum = 1
+		}
+		c.activeEventNum = c.nextEventNum
+	} else if c.activeButton == 1 {
+		c.activeButton = 0
+		c.dragStarted = false
+	}
+	c.mu.Unlock()
+}
+
+func (c *ClientInjector) CurrentCursorPos() (float64, float64) {
+	c.mu.Lock()
+	if c.hasCurPos {
+		x, y := c.curX, c.curY
+		c.mu.Unlock()
+		return x, y
+	}
+	c.mu.Unlock()
+	var rx, ry C.double
+	C.mk_get_cursor_pos(&rx, &ry)
+	return float64(rx), float64(ry)
+}
+
+// LeaveForDragHandoff cleanly exits Client focus after a cross-screen drag handoff to Master.
+func (c *ClientInjector) LeaveForDragHandoff() {
+	c.mu.Lock()
+	hasBounds := c.hasBounds
+	hideX, hideY := c.maxX, c.maxY
+	held := c.drainHeldKeysLocked()
+	c.focused = false
+	c.activeButton = 0
+	c.dragStarted = false
+	c.activeModFlags = 0
+	c.returnEdge = 0
+	c.hasCurPos = false
+	c.mu.Unlock()
+
+	releaseAllInputs(held, 1, hideX, hideY)
+	if !hasBounds {
+		_, _, hideX, hideY = c.refreshBounds()
+	}
+	C.mk_warp_cursor_abs(C.double(hideX), C.double(hideY), 0)
 }
 
 func (c *ClientInjector) refreshBounds() (minX, minY, maxX, maxY float64) {
@@ -403,6 +463,10 @@ func (c *ClientInjector) OnFocusLeave() {
 	hideX, hideY := c.maxX, c.maxY
 	prevBtn := c.activeButton
 	held := c.drainHeldKeysLocked()
+	if !wasFocused && len(held) == 0 && prevBtn == 0 {
+		c.mu.Unlock()
+		return
+	}
 	if wasFocused && hasPos {
 		c.savedX = cx
 		c.savedY = cy
@@ -418,7 +482,10 @@ func (c *ClientInjector) OnFocusLeave() {
 
 	// 离开 Mac 屏幕时无条件释放所有修饰键、普通键和鼠标按键。
 	releaseAllInputs(held, prevBtn, cx, cy)
-	if wasFocused && !hasPos {
+	if !wasFocused {
+		return
+	}
+	if !hasPos {
 		var rx, ry C.double
 		C.mk_get_cursor_pos(&rx, &ry)
 		c.mu.Lock()
@@ -508,6 +575,23 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 				cb(normY)
 			}
 			return
+		}
+	} else if allowRet && !inCorner && btn == 1 {
+		if (retEdge == 2 && nx >= maxX && dx > 0) || (retEdge == 1 && nx <= minX && dx < 0) {
+			dragCb := c.onDragReturnEdge
+			if dragCb != nil && now.After(c.dragProbeUntil) {
+				c.dragProbeUntil = now.Add(400 * time.Millisecond)
+				probeX := nx
+				if probeX < minX {
+					probeX = minX
+				}
+				if probeX > maxX {
+					probeX = maxX
+				}
+				c.mu.Unlock()
+				go dragCb(normY, probeX, ny)
+				return
+			}
 		}
 	}
 
