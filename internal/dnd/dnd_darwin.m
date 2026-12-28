@@ -683,6 +683,47 @@ void mk_dnd_drop_paste_at(double cgX, double cgY) {
     }
 }
 
+// 返回光标 (cgX, cgY) 下方的窗口类型（排除本进程浮标窗和桌面背景）：
+// 0 = 落在桌面空白处；1 = 落在 Finder 普通窗口上；2 = 落在其他应用窗口上。
+int mk_dnd_window_role_at(double cgX, double cgY) {
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (list == NULL) return 0;
+        CGPoint pt = CGPointMake(cgX, cgY);
+        pid_t selfPid = getpid();
+        int role = 0;
+        CFIndex count = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (NSDictionary *)CFArrayGetValueAtIndex(list, i);
+            if (info == nil) continue;
+            pid_t pid = (pid_t)[info[(id)kCGWindowOwnerPID] intValue];
+            if (pid == selfPid) continue;
+            NSNumber *alphaNum = info[(id)kCGWindowAlpha];
+            if (alphaNum != nil && alphaNum.doubleValue <= 0.01) continue;
+            NSInteger layer = [info[(id)kCGWindowLayer] integerValue];
+            if (layer != 0) continue;
+            NSDictionary *boundsDict = info[(id)kCGWindowBounds];
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)boundsDict, &bounds)) continue;
+            if (bounds.size.width < 2.0 || bounds.size.height < 2.0 || !CGRectContainsPoint(bounds, pt)) continue;
+
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            NSString *bid = app ? app.bundleIdentifier : nil;
+            if (bid != nil && [bid isEqualToString:@"com.apple.finder"]) {
+                role = 1;
+            } else {
+                role = 2;
+            }
+            break;
+        }
+        CFRelease(list);
+        return role;
+    }
+}
+
 void mk_dnd_shutdown(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gCatcherPanel != nil) {

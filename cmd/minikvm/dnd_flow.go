@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -17,11 +19,12 @@ import (
 )
 
 const (
-	dragProbeTimeout            = 140 * time.Millisecond
-	dragDownloadTimeout         = 25 * time.Second
-	ghostTrackInterval          = 16 * time.Millisecond
-	ghostTrackTimeout           = 30 * time.Second
-	nativeEarlyFallbackWindow   = 400 * time.Millisecond
+	dragProbeTimeout          = 140 * time.Millisecond
+	dragDownloadTimeout       = 5 * time.Minute
+	ghostTrackInterval        = 16 * time.Millisecond
+	ghostTrackTimeout         = 30 * time.Second
+	nativeEarlyFallbackWindow = 400 * time.Millisecond
+	loadingGhostDelay         = 180 * time.Millisecond
 )
 
 func (a *miniKVMApp) dragSettings() (enabled bool, maxDirectMB int, downloadDir string, clipMaxMB int, mode string) {
@@ -195,8 +198,238 @@ func writeDragFallbackClipboard(cm *clip.Manager, payload dnd.Payload) error {
 }
 
 type ghostMaterializeResult struct {
-	payload dnd.Payload
-	err     error
+	payload      dnd.Payload
+	fallbackOnly bool
+	err          error
+}
+
+func uniqueDestPath(destDir, baseName string, isDir bool) string {
+	candidate := filepath.Join(destDir, baseName)
+	if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+		return candidate
+	}
+	ext := ""
+	stem := baseName
+	if !isDir {
+		ext = filepath.Ext(baseName)
+		if ext != "" && ext != baseName {
+			stem = strings.TrimSuffix(baseName, ext)
+		} else {
+			ext = ""
+		}
+	}
+	for i := 1; i < 10000; i++ {
+		p := filepath.Join(destDir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			return p
+		}
+	}
+	return filepath.Join(destDir, fmt.Sprintf("%s_%d%s", stem, time.Now().UnixNano(), ext))
+}
+
+func copySingleFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode.Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func copyPathRecursive(src, dst string) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return copySingleFile(src, dst, info.Mode())
+	}
+	if err := os.MkdirAll(dst, info.Mode().Perm()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := copyPathRecursive(filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// moveOrCopyIntoDir 将已下载的源路径安全移入目标目录（同卷瞬移、跨卷拷贝、同名自动加 (1) 不覆盖）。
+func moveOrCopyIntoDir(srcPaths []string, destDir string) ([]string, error) {
+	if len(srcPaths) == 0 || destDir == "" {
+		return nil, fmt.Errorf("源路径或目标目录为空")
+	}
+	placed := make([]string, 0, len(srcPaths))
+	for _, src := range srcPaths {
+		info, err := os.Lstat(src)
+		if err != nil {
+			return placed, err
+		}
+		dst := uniqueDestPath(destDir, filepath.Base(src), info.IsDir())
+		if rerr := os.Rename(src, dst); rerr == nil {
+			placed = append(placed, dst)
+			continue
+		}
+		if cerr := copyPathRecursive(src, dst); cerr != nil {
+			return placed, cerr
+		}
+		_ = os.RemoveAll(src)
+		placed = append(placed, dst)
+	}
+	return placed, nil
+}
+
+func formatLoadingLabel(ev proto.DragEnterEvent) string {
+	label := shortDragLabel(ev)
+	if ev.Kind == proto.ClipKindFiles && ev.TotalSize >= 5*1024*1024 {
+		return fmt.Sprintf("⏳ 接收 %s (%.0fMB)…", label, float64(ev.TotalSize)/(1024*1024))
+	}
+	return "⏳ 正在接收 " + label + "..."
+}
+
+func deliverDeferredDrop(
+	ev proto.DragEnterEvent,
+	payload dnd.Payload,
+	destDir string,
+	reason string,
+	writeClip func(dnd.Payload) error,
+	sendEnd func(proto.DragEndEvent),
+	logf func(string, ...any),
+) {
+	if payload.Kind == proto.ClipKindFiles && destDir != "" {
+		placed, err := moveOrCopyIntoDir(payload.Files, destDir)
+		if err == nil && len(placed) > 0 {
+			_ = writeClip(dnd.Payload{Kind: proto.ClipKindFiles, Files: placed})
+			logf("跨屏传输完成，已自动放入「%s」 ✓ (%s)", filepath.Base(destDir), describeDragEvent(ev))
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "auto_dir:" + filepath.Base(destDir)})
+			return
+		}
+		logf("自动放入目录「%s」失败 (%v)，已改为剪贴板兜底", destDir, err)
+	}
+	if werr := writeClip(payload); werr != nil {
+		logf("写入剪贴板兜底失败: %v", werr)
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: werr.Error()})
+		return
+	}
+	logf("拖放内容已就绪（%s），已写入本机剪贴板，按粘贴即可使用 (%s)", reason, describeDragEvent(ev))
+	sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+}
+
+// materializeWithTracking 负责在下载载荷期间展示跟手进度浮标并追踪用户是否提前松手：
+// 1) 若下载完成时用户仍按着左键，返回 handled=false 让上层继续原生拖拽或松手自动粘贴；
+// 2) 若下载期间用户已提前松手（如拖几百 MB 文件夹到桌面/Finder 文件夹后立刻松手），
+//    立刻识别松手坐标下的桌面/文件夹目录并释放回边锁，待后台传完直接静默放入目标文件夹。
+func materializeWithTracking(
+	ctx context.Context,
+	dndBe dnd.Backend,
+	ev proto.DragEnterEvent,
+	startX, startY float64,
+	showImmediately bool,
+	isLeftDown func() bool,
+	getCursorPos func() (float64, float64),
+	materialize func(context.Context, proto.DragEnterEvent) (dnd.Payload, bool, error),
+	resolveDropDir func(x, y float64) (string, bool),
+	onEarlyRelease func(),
+	writeClip func(dnd.Payload) error,
+	sendEnd func(proto.DragEndEvent),
+	logf func(string, ...any),
+) (payload dnd.Payload, fallbackOnly bool, lastX, lastY float64, handled bool, err error) {
+	lastX, lastY = startX, startY
+	loadingLabel := formatLoadingLabel(ev)
+	ghostShown := false
+	if showImmediately && dndBe != nil {
+		dndBe.ShowGhost(lastX, lastY, loadingLabel)
+		ghostShown = true
+	}
+
+	doneCh := make(chan ghostMaterializeResult, 1)
+	go func() {
+		p, fb, merr := materialize(ctx, ev)
+		doneCh <- ghostMaterializeResult{payload: p, fallbackOnly: fb, err: merr}
+	}()
+
+	ticker := time.NewTicker(ghostTrackInterval)
+	defer ticker.Stop()
+
+	startedAt := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			if ghostShown && dndBe != nil {
+				dndBe.HideGhost()
+			}
+			return dnd.Payload{}, false, lastX, lastY, true, ctx.Err()
+
+		case res := <-doneCh:
+			if ghostShown && dndBe != nil && !showImmediately {
+				dndBe.HideGhost()
+			}
+			if res.err != nil {
+				if ghostShown && dndBe != nil {
+					dndBe.HideGhost()
+				}
+				return dnd.Payload{}, false, lastX, lastY, false, res.err
+			}
+			if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
+				lastX, lastY = cx, cy
+			}
+			return res.payload, res.fallbackOnly, lastX, lastY, false, nil
+
+		case <-ticker.C:
+			if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
+				lastX, lastY = cx, cy
+			}
+			if !isLeftDown() {
+				if ghostShown && dndBe != nil {
+					dndBe.HideGhost()
+				}
+				// 松手瞬间立刻锁定桌面/文件夹目录并释放回边，用户无需原地等待大文件传完即可滑回原电脑继续工作。
+				var destDir string
+				if ev.Kind == proto.ClipKindFiles && resolveDropDir != nil {
+					if d, ok := resolveDropDir(lastX, lastY); ok {
+						destDir = d
+						logf("已锁定落点文件夹「%s」，后台传完后将自动放入（可先切回继续其他操作）", filepath.Base(destDir))
+					}
+				}
+				if onEarlyRelease != nil {
+					onEarlyRelease()
+				}
+				select {
+				case <-ctx.Done():
+					return dnd.Payload{}, false, lastX, lastY, true, ctx.Err()
+				case res := <-doneCh:
+					if res.err != nil {
+						logf("拉取跨屏拖放内容失败: %v", res.err)
+						sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: res.err.Error()})
+						return dnd.Payload{}, false, lastX, lastY, true, res.err
+					}
+					deliverDeferredDrop(ev, res.payload, destDir, "已提前松开鼠标", writeClip, sendEnd, logf)
+					return dnd.Payload{}, false, lastX, lastY, true, nil
+				}
+			}
+			if !ghostShown && dndBe != nil && time.Since(startedAt) >= loadingGhostDelay {
+				dndBe.ShowGhost(lastX, lastY, loadingLabel)
+				ghostShown = true
+			} else if ghostShown && dndBe != nil {
+				dndBe.MoveGhost(lastX, lastY)
+			}
+		}
+	}
 }
 
 // runGhostPasteWithPayload 在载荷已经下载就绪的前提下运行方案 A 跟手气泡并松手自动粘贴。
@@ -599,40 +832,56 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 	}
 
 	if mode == "ghost_paste" && dndBe != nil {
-		runGhostPasteTarget(
-			ctx, dndBe, ev, entryX, entryY,
-			isLeftDown, getCursorPos, a.materializeDragPayload, writeClip, sendEnd, a.addLog,
+		payload, _, lx, ly, handled, err := materializeWithTracking(
+			ctx, dndBe, ev, entryX, entryY, true,
+			isLeftDown, getCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+			nil, writeClip, sendEnd, a.addLog,
 		)
+		if handled {
+			return
+		}
+		if err != nil {
+			a.addLog("拉取跨屏拖放内容失败: %v", err)
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
+			return
+		}
+		runGhostPasteWithPayload(ctx, dndBe, ev, payload, lx, ly, isLeftDown, getCursorPos, writeClip, sendEnd, a.addLog)
 		return
 	}
 
-	payload, fallbackOnly, err := a.materializeDragPayload(ctx, ev)
+	payload, fallbackOnly, lx, ly, handled, err := materializeWithTracking(
+		ctx, dndBe, ev, entryX, entryY, false,
+		isLeftDown, getCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+		nil, writeClip, sendEnd, a.addLog,
+	)
+	if handled {
+		return
+	}
 	if err != nil {
 		a.addLog("拉取跨屏拖放内容失败: %v", err)
 		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
 		return
 	}
+	entryX, entryY = lx, ly
 
 	if fallbackOnly || dndBe == nil {
-		if werr := writeClip(payload); werr != nil {
-			a.addLog("写入剪贴板兜底失败: %v", werr)
-		} else {
-			a.addLog("大文件已后台拉取完成并写入本机剪贴板，按粘贴即可使用 (%s)", describeDragEvent(ev))
+		var destDir string
+		if ev.Kind == proto.ClipKindFiles {
+			destDir, _ = dnd.ResolveDropDirAt(entryX, entryY)
 		}
-		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+		deliverDeferredDrop(ev, payload, destDir, "超过直拖大小上限", writeClip, sendEnd, a.addLog)
 		return
 	}
 
 	// 下载完成后实时核验物理左键状态与最新光标位置：
-	// 若用户已提前松手则直接转剪贴板兜底，否则在最新光标位置启动原生拖拽（秒退自动无缝接力跟手气泡）。
+	// 若下载完成的瞬间用户恰好刚松手，尝试直接放入落点文件夹，否则启动原生拖拽（秒退自动无缝接力跟手气泡）。
 	if hook != nil {
 		if !isLeftDown() {
-			if werr := writeClip(payload); werr != nil {
-				a.addLog("写入剪贴板兜底失败: %v", werr)
-			} else {
-				a.addLog("拖放内容已就绪（已提前松手），已放入本机剪贴板可直接粘贴 (%s)", describeDragEvent(ev))
+			var destDir string
+			if ev.Kind == proto.ClipKindFiles {
+				destDir, _ = dnd.ResolveDropDirAt(entryX, entryY)
 			}
-			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+			deliverDeferredDrop(ev, payload, destDir, "已提前松手", writeClip, sendEnd, a.addLog)
 			return
 		}
 		if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
@@ -724,17 +973,39 @@ func (a *miniKVMApp) handleClientDragEnter(
 	writeClip := func(p dnd.Payload) error { return writeDragFallbackClipboard(cm, p) }
 	sendEnd := func(endEv proto.DragEndEvent) { _ = tcpClient.SendJSONAsync(proto.PacketDragEnd, endEv) }
 
+	startX, startY := injector.CurrentCursorPos()
+	onEarlyRelease := func() {
+		injector.SetDragButtonActive(false)
+		injector.SetSuppressReturnEdge(false)
+	}
+
 	if mode == "ghost_paste" && dndBe != nil {
 		defer injector.SetSuppressReturnEdge(false)
-		cx, cy := injector.CurrentCursorPos()
-		runGhostPasteTarget(
-			ctx, dndBe, ev, cx, cy,
-			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayload, writeClip, sendEnd, a.addLog,
+		payload, _, lx, ly, handled, err := materializeWithTracking(
+			ctx, dndBe, ev, startX, startY, true,
+			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+			onEarlyRelease, writeClip, sendEnd, a.addLog,
 		)
+		if handled {
+			return
+		}
+		if err != nil {
+			a.addLog("拉取跨屏拖放内容失败: %v", err)
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
+			return
+		}
+		runGhostPasteWithPayload(ctx, dndBe, ev, payload, lx, ly, isLeftDown, injector.CurrentCursorPos, writeClip, sendEnd, a.addLog)
 		return
 	}
 
-	payload, fallbackOnly, err := a.materializeDragPayload(ctx, ev)
+	payload, fallbackOnly, lx, ly, handled, err := materializeWithTracking(
+		ctx, dndBe, ev, startX, startY, false,
+		isLeftDown, injector.CurrentCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+		onEarlyRelease, writeClip, sendEnd, a.addLog,
+	)
+	if handled {
+		return
+	}
 	if err != nil {
 		injector.SetSuppressReturnEdge(false)
 		a.addLog("拉取跨屏拖放内容失败: %v", err)
@@ -742,23 +1013,25 @@ func (a *miniKVMApp) handleClientDragEnter(
 		return
 	}
 
-	// 如果文件超过直拖阈值，或在下载期间用户已经提前松开左键，直接写入剪贴板兜底绝不丢文件。
+	// 如果文件超过直拖阈值，或在下载完成瞬间用户刚好松开左键，优先自动放入目标桌面/文件夹，否则写剪贴板兜底。
 	if fallbackOnly || dragReleasedFlag.Load() || dndBe == nil {
 		injector.SetSuppressReturnEdge(false)
-		if werr := writeClip(payload); werr != nil {
-			a.addLog("写入剪贴板兜底失败: %v", werr)
-		} else {
-			reason := "已提前松开鼠标"
-			if fallbackOnly {
-				reason = "超过直拖大小上限"
-			}
-			a.addLog("拖放内容已就绪（%s），已写入本机剪贴板，按粘贴即可使用 (%s)", reason, describeDragEvent(ev))
+		reason := "已提前松开鼠标"
+		if fallbackOnly {
+			reason = "超过直拖大小上限"
 		}
-		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+		var destDir string
+		if ev.Kind == proto.ClipKindFiles {
+			destDir, _ = dnd.ResolveDropDirAt(lx, ly)
+		}
+		deliverDeferredDrop(ev, payload, destDir, reason, writeClip, sendEnd, a.addLog)
 		return
 	}
 
-	cx, cy := injector.CurrentCursorPos()
+	cx, cy := lx, ly
+	if nx, ny := injector.CurrentCursorPos(); nx != 0 || ny != 0 {
+		cx, cy = nx, ny
+	}
 	runNativeTargetWithAutoFallback(
 		ctx, dndBe, ev, payload, cx, cy,
 		isLeftDown, injector.CurrentCursorPos, writeClip, sendEnd,

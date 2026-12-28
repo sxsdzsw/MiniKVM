@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	appVersion           = "1.1.4"
+	appVersion           = "1.1.5"
 	defaultLANSecret     = "minikvm-lan-default"
 	uiListenAddr         = "127.0.0.1:24803"
 	currentConfigVersion = 2
