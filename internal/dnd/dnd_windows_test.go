@@ -91,4 +91,30 @@ func TestDSQueryContinueDragPhysicalLeftDown(t *testing.T) {
 	if got := dsQueryContinueDrag(0, 0, 0); got != dragDropSDrop {
 		t.Fatalf("expected dragDropSDrop fallback with MK_LBUTTON cleared, got 0x%x", got)
 	}
+	if calls := b.targetQueryCalls.Load(); calls != 6 {
+		t.Fatalf("expected 6 targetQueryCalls, got %d", calls)
+	}
+}
+
+func TestBeginTargetDragValidationAndReentry(t *testing.T) {
+	b := &windowsBackend{}
+	if err := b.BeginTargetDrag(0, 0, Payload{}, nil); err == nil {
+		t.Fatal("expected error for empty payload")
+	}
+	// 未启动 STA 时应清理 targetActive，避免永久锁死后续拖拽。
+	p := Payload{Kind: "text", Data: []byte("hi")}
+	if err := b.BeginTargetDrag(0, 0, p, nil); err == nil {
+		t.Fatal("expected error when STA loop is not running")
+	}
+	if b.targetActive.Load() {
+		t.Fatal("targetActive should be reset when postSTA fails")
+	}
+	// 活跃中重入应立即返回错误并标记取消。
+	b.targetActive.Store(true)
+	if err := b.BeginTargetDrag(0, 0, p, nil); err == nil {
+		t.Fatal("expected error when target drag is already active")
+	}
+	if !b.targetCancel.Load() {
+		t.Fatal("expected reentry rejection to trigger targetCancel")
+	}
 }

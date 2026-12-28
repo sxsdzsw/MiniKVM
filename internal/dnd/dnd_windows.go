@@ -63,7 +63,6 @@ const (
 	wmPaintDnd      = 0x000F
 	wmEraseBkgndDnd = 0x0014
 	wmMouseActivate = 0x0021
-	wmLButtonDownD  = 0x0201
 	wmAppJob        = 0x8000 + 40
 	wmAppQuitDnd    = 0x8000 + 41
 
@@ -79,7 +78,6 @@ const (
 
 	miniKVMInjectedTagDnd uintptr = 0x4D4B564D
 
-	initiatorSizeDnd int32 = 160
 	ghostHeightDnd   int32 = 34
 	ghostMinWidthDnd int32 = 156
 	ghostMaxWidthDnd int32 = 340
@@ -116,10 +114,15 @@ var (
 	procDispatchMessageWDnd    = user32Dnd.NewProc("DispatchMessageW")
 	procPostMessageWDnd        = user32Dnd.NewProc("PostMessageW")
 	procPostQuitMessageDnd     = user32Dnd.NewProc("PostQuitMessage")
-	procSetWindowPosDnd        = user32Dnd.NewProc("SetWindowPos")
-	procSetForegroundWindowDnd = user32Dnd.NewProc("SetForegroundWindow")
-	procBringWindowToTopDnd    = user32Dnd.NewProc("BringWindowToTop")
-	procShowWindowDnd          = user32Dnd.NewProc("ShowWindow")
+	procSetWindowPosDnd             = user32Dnd.NewProc("SetWindowPos")
+	procGetForegroundWindowDnd      = user32Dnd.NewProc("GetForegroundWindow")
+	procGetWindowThreadProcessIdDnd = user32Dnd.NewProc("GetWindowThreadProcessId")
+	procAttachThreadInputDnd        = user32Dnd.NewProc("AttachThreadInput")
+	procSetForegroundWindowDnd      = user32Dnd.NewProc("SetForegroundWindow")
+	procSetActiveWindowDnd          = user32Dnd.NewProc("SetActiveWindow")
+	procBringWindowToTopDnd         = user32Dnd.NewProc("BringWindowToTop")
+	procReleaseCaptureDnd           = user32Dnd.NewProc("ReleaseCapture")
+	procShowWindowDnd               = user32Dnd.NewProc("ShowWindow")
 	procUpdateWindowDnd        = user32Dnd.NewProc("UpdateWindow")
 	procInvalidateRectDnd      = user32Dnd.NewProc("InvalidateRect")
 	procGetClientRectDnd       = user32Dnd.NewProc("GetClientRect")
@@ -128,7 +131,6 @@ var (
 	procDrawTextWDnd           = user32Dnd.NewProc("DrawTextW")
 	procGetSystemMetricsDnd    = user32Dnd.NewProc("GetSystemMetrics")
 	procSetLayeredWinAttrDnd   = user32Dnd.NewProc("SetLayeredWindowAttributes")
-	procGetCursorPosDnd        = user32Dnd.NewProc("GetCursorPos")
 	procSetCursorPosDnd        = user32Dnd.NewProc("SetCursorPos")
 	procSendInputDnd           = user32Dnd.NewProc("SendInput")
 	procRegisterClipFormatWDnd = user32Dnd.NewProc("RegisterClipboardFormatW")
@@ -143,6 +145,7 @@ var (
 	procSetTextColorDnd     = gdi32Dnd.NewProc("SetTextColor")
 	procCreateFontWDnd      = gdi32Dnd.NewProc("CreateFontW")
 
+	procGetCurrentThreadIdDnd  = kernel32Dnd.NewProc("GetCurrentThreadId")
 	procGetModuleHandleWDnd    = kernel32Dnd.NewProc("GetModuleHandleW")
 	procGlobalAllocDnd         = kernel32Dnd.NewProc("GlobalAlloc")
 	procGlobalLockDnd          = kernel32Dnd.NewProc("GlobalLock")
@@ -483,6 +486,9 @@ func dsQueryContinueDrag(_, fEscapePressed, grfKeyState uintptr) uintptr {
 	winBeMu.Lock()
 	b := winBe
 	winBeMu.Unlock()
+	if b != nil {
+		b.targetQueryCalls.Add(1)
+	}
 	if fEscapePressed != 0 || (b != nil && b.targetCancel.Load()) {
 		return dragDropSCancel
 	}
@@ -877,11 +883,9 @@ type windowsBackend struct {
 
 	physicalLeftDownFn func() bool
 
-	pendingTarget Payload
-	awaitingLDown bool
-	targetGen     uint64
-	targetOnEnd   func(completed bool, detail string)
-	targetCancel  atomic.Bool
+	targetActive     atomic.Bool
+	targetCancel     atomic.Bool
+	targetQueryCalls atomic.Int32
 }
 
 // NewBackend returns the Windows pure-Go OLE/COM dual-window drag-and-drop backend.
@@ -1015,7 +1019,7 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 	procRegisterClassExWDnd.Call(uintptr(unsafe.Pointer(&gwc)))
 
 	catcherExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd | wsExNoActivateDnd)
-	// Initiator 不加 WS_EX_NOACTIVATE，确保合成左键命中后 OLE DoDragDrop 能获得完整前台/捕获上下文。
+	// Initiator 不加 WS_EX_NOACTIVATE，供 DoDragDrop 启动前短暂取得前台焦点，保证 OLE 内部 SetCapture 生效。
 	initExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd)
 	ghostExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd | wsExTransparentDnd | wsExNoActivateDnd)
 
@@ -1025,7 +1029,7 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 	)
 	initHwnd, _, _ := procCreateWindowExWDnd.Call(
 		initExStyle, uintptr(unsafe.Pointer(initClass)), 0, uintptr(wsPopupDnd),
-		0, 0, uintptr(initiatorSizeDnd), uintptr(initiatorSizeDnd), 0, 0, hInst, 0,
+		0, 0, 1, 1, 0, 0, hInst, 0,
 	)
 	ghostHwnd, _, _ := procCreateWindowExWDnd.Call(
 		ghostExStyle, uintptr(unsafe.Pointer(ghostClass)), 0, uintptr(wsPopupDnd),
@@ -1104,73 +1108,65 @@ func catcherWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 }
 
 func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	switch msg {
-	case wmMouseActivate:
+	if msg == wmMouseActivate {
 		return maActivate
-	case wmLButtonDownD:
-		winBeMu.Lock()
-		b := winBe
-		winBeMu.Unlock()
-		if b == nil {
-			return 0
-		}
-		b.mu.Lock()
-		if !b.awaitingLDown {
-			b.mu.Unlock()
-			return 0
-		}
-		b.awaitingLDown = false
-		payload := b.pendingTarget
-		onEnd := b.targetOnEnd
-		b.targetOnEnd = nil
-		b.mu.Unlock()
-
-		// 将发起窗移至屏幕外 1x1 保持有效但不遮挡目标文件夹，等 DoDragDrop 结束后再隐藏。
-		offscreen := int32(-32000)
-		procSetWindowPosDnd.Call(hwnd, 0, uintptr(offscreen), uintptr(offscreen), 1, 1, swpNoActivateDnd|swpNoZOrderDnd)
-
-		var pDataObj uintptr
-		var needRelease bool
-		if payload.Kind == proto.ClipKindFiles {
-			if shellObj, ok := buildShellFileDataObject(payload.Files); ok {
-				pDataObj = shellObj
-				needRelease = true
-			}
-		}
-		if pDataObj == 0 {
-			pDataObj = prepareStaticDataObject(payload)
-		}
-
-		// 轻推 1px 鼠标位移，让 Windows DoDragDrop 立刻渲染拖拽图标与「+ 复制」提示。
-		time.AfterFunc(25*time.Millisecond, func() {
-			var mv dndMouseInput
-			mv.Type = inputMouseDnd
-			mv.Mi.Dx = 1
-			mv.Mi.DwFlags = mouseMoveDnd
-			mv.Mi.DwExtraInfo = miniKVMInjectedTagDnd
-			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
-		})
-
-		b.targetCancel.Store(false)
-		var effect uint32
-		hr, _, _ := procDoDragDrop.Call(
-			pDataObj,
-			uintptr(unsafe.Pointer(&gDropSource)),
-			uintptr(dropEffectCopy),
-			uintptr(unsafe.Pointer(&effect)),
-		)
-		procShowWindowDnd.Call(hwnd, swHideDnd)
-		if needRelease {
-			releaseCOMObject(pDataObj)
-		}
-		if onEnd != nil {
-			detail := fmt.Sprintf("hr=0x%08x effect=%d shell=%v", hr, effect, needRelease)
-			go onEnd(hr == dragDropSDrop && effect != dropEffectNone, detail)
-		}
-		return 0
 	}
 	ret, _, _ := procDefWindowProcWDnd.Call(hwnd, uintptr(msg), wParam, lParam)
 	return ret
+}
+
+func sendInjectedMouseMove(dx, dy int32) {
+	var mv dndMouseInput
+	mv.Type = inputMouseDnd
+	mv.Mi.Dx = dx
+	mv.Mi.Dy = dy
+	mv.Mi.DwFlags = mouseMoveDnd
+	mv.Mi.DwExtraInfo = miniKVMInjectedTagDnd
+	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
+}
+
+func sendInjectedEscape() {
+	var down, up dndKeybdInput
+	down.Type = inputKeybdDnd
+	down.Ki.WVk = vkEscapeDnd
+	down.Ki.DwExtraInfo = miniKVMInjectedTagDnd
+	up.Type = inputKeybdDnd
+	up.Ki.WVk = vkEscapeDnd
+	up.Ki.DwFlags = keyUpDnd
+	up.Ki.DwExtraInfo = miniKVMInjectedTagDnd
+	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
+	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
+}
+
+// activateSTAWindowForDrag 将 STA 线程的屏外 1x1 发起窗短暂设为前台，确保 ole32 DoDragDrop 内部 SetCapture 能接管全屏鼠标事件。
+func activateSTAWindowForDrag(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	procReleaseCaptureDnd.Call()
+	offscreen := int32(-32000)
+	procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(offscreen), uintptr(offscreen), 1, 1, swpShowWindowDnd)
+	procShowWindowDnd.Call(hwnd, swShowDnd)
+
+	fgHwnd, _, _ := procGetForegroundWindowDnd.Call()
+	curTid, _, _ := procGetCurrentThreadIdDnd.Call()
+	var fgTid uintptr
+	if fgHwnd != 0 && fgHwnd != hwnd {
+		fgTid, _, _ = procGetWindowThreadProcessIdDnd.Call(fgHwnd, 0)
+	}
+	attached := false
+	if fgTid != 0 && curTid != 0 && fgTid != curTid {
+		ret, _, _ := procAttachThreadInputDnd.Call(curTid, fgTid, 1)
+		attached = ret != 0
+	}
+	procSetForegroundWindowDnd.Call(hwnd)
+	procBringWindowToTopDnd.Call(hwnd)
+	procSetActiveWindowDnd.Call(hwnd)
+	if attached {
+		procAttachThreadInputDnd.Call(curTid, fgTid, 0)
+	}
+	nowFg, _, _ := procGetForegroundWindowDnd.Call()
+	return nowFg == hwnd
 }
 
 func ghostWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -1358,115 +1354,124 @@ func (b *windowsBackend) CancelSourceDrag() {
 		}
 	})
 	// 发一次带 MiniKVM 标记的 Escape 键优雅取消源端 DoDragDrop，防止被低级钩子转发给远端。
-	var down, up dndKeybdInput
-	down.Type = inputKeybdDnd
-	down.Ki.WVk = vkEscapeDnd
-	down.Ki.DwExtraInfo = miniKVMInjectedTagDnd
-	up.Type = inputKeybdDnd
-	up.Ki.WVk = vkEscapeDnd
-	up.Ki.DwFlags = keyUpDnd
-	up.Ki.DwExtraInfo = miniKVMInjectedTagDnd
-	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
-	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
+	sendInjectedEscape()
 }
 
-func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool, detail string)) error {
+func (b *windowsBackend) BeginTargetDrag(_, _ float64, payload Payload, onEnd func(completed bool, detail string)) error {
 	if payload.Empty() {
 		return errors.New("empty drag payload")
 	}
-
-	b.mu.Lock()
-	b.targetGen++
-	gen := b.targetGen
-	b.pendingTarget = payload
-	b.awaitingLDown = true
-	b.targetOnEnd = onEnd
-	b.mu.Unlock()
+	if !b.targetActive.CompareAndSwap(false, true) {
+		b.CancelTargetDrag()
+		return errors.New("target drag already active")
+	}
 	b.targetCancel.Store(false)
+	b.targetQueryCalls.Store(0)
 
-	ix, iy := int32(x), int32(y)
-	half := initiatorSizeDnd / 2
+	// 直接在 STA 线程启动 OLE DoDragDrop，不再依赖合成 WM_LBUTTONDOWN 命中透明窗（避免前景锁/UIPI/内核按键状态冲突超时）。
 	ok := b.postSTA(func() {
+		defer b.targetActive.Store(false)
+
 		b.mu.Lock()
 		hwnd := b.initiatorHwnd
+		leftFn := b.physicalLeftDownFn
 		b.mu.Unlock()
-		if hwnd == 0 {
+
+		if leftFn != nil && !leftFn() {
+			if onEnd != nil {
+				go onEnd(false, "released before DoDragDrop")
+			}
 			return
 		}
-		procSetCursorPosDnd.Call(uintptr(ix), uintptr(iy))
-		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(ix-half), uintptr(iy-half), uintptr(initiatorSizeDnd), uintptr(initiatorSizeDnd), swpShowWindowDnd)
-		procSetForegroundWindowDnd.Call(hwnd)
-		procBringWindowToTopDnd.Call(hwnd)
-		procShowWindowDnd.Call(hwnd, swShowDnd)
-		procUpdateWindowDnd.Call(hwnd)
+
+		var pDataObj uintptr
+		var needRelease bool
+		if payload.Kind == proto.ClipKindFiles {
+			if shellObj, ok := buildShellFileDataObject(payload.Files); ok {
+				pDataObj = shellObj
+				needRelease = true
+			}
+		}
+		if pDataObj == 0 {
+			pDataObj = prepareStaticDataObject(payload)
+		}
+		if needRelease {
+			defer releaseCOMObject(pDataObj)
+		}
+
+		fgOK := activateSTAWindowForDrag(hwnd)
+		if hwnd != 0 {
+			defer procShowWindowDnd.Call(hwnd, swHideDnd)
+		}
+
+		doneCh := make(chan struct{})
+		go func() {
+			// 25ms 后微推 1px 让 Windows 立即渲染原生拖拽图标与「+ 复制」提示。
+			nudgeTimer := time.NewTimer(25 * time.Millisecond)
+			defer nudgeTimer.Stop()
+			ticker := time.NewTicker(15 * time.Millisecond)
+			defer ticker.Stop()
+
+			var releaseSince time.Time
+			nudgeDir := int32(1)
+			for {
+				select {
+				case <-doneCh:
+					return
+				case <-nudgeTimer.C:
+					if !b.targetCancel.Load() && (leftFn == nil || leftFn()) {
+						sendInjectedMouseMove(1, 0)
+					}
+				case <-ticker.C:
+					canceled := b.targetCancel.Load()
+					released := leftFn != nil && !leftFn()
+					if !canceled && !released {
+						continue
+					}
+					if releaseSince.IsZero() {
+						releaseSince = time.Now()
+					}
+					// 当物理左键松手或被取消时，交替 ±1px 唤醒 DoDragDrop 消息循环，确保立即回调 QueryContinueDrag 完成投放/取消。
+					sendInjectedMouseMove(nudgeDir, 0)
+					nudgeDir = -nudgeDir
+					// 极端情况下（如 UIPI 导致未拿到前台捕获）250ms 兜底解卡，防止永久阻塞 STA 线程。
+					if time.Since(releaseSince) > 250*time.Millisecond {
+						sendInjectedEscape()
+						return
+					}
+				}
+			}
+		}()
+
+		var effect uint32
+		hr, _, _ := procDoDragDrop.Call(
+			pDataObj,
+			uintptr(unsafe.Pointer(&gDropSource)),
+			uintptr(dropEffectCopy),
+			uintptr(unsafe.Pointer(&effect)),
+		)
+		close(doneCh)
+
+		if onEnd != nil {
+			detail := fmt.Sprintf("hr=0x%08x effect=%d shell=%v fg=%v q=%d", hr, effect, needRelease, fgOK, b.targetQueryCalls.Load())
+			go onEnd(hr == dragDropSDrop && effect != dropEffectNone, detail)
+		}
 	})
 	if !ok {
-		b.mu.Lock()
-		b.awaitingLDown = false
-		b.targetOnEnd = nil
-		b.mu.Unlock()
+		b.targetActive.Store(false)
 		return errors.New("Windows DnD STA loop not running")
 	}
-
-	// 延迟 20ms 在 STA 线程内重读实时光标并重对齐 160x160 发起窗，再注入带标记左键按下触发 WM_LBUTTONDOWN -> DoDragDrop。
-	time.AfterFunc(20*time.Millisecond, func() {
-		b.postSTA(func() {
-			b.mu.Lock()
-			active := b.targetGen == gen && b.awaitingLDown
-			hwnd := b.initiatorHwnd
-			b.mu.Unlock()
-			if !active || hwnd == 0 {
-				return
-			}
-			var pt dndPoint
-			cx, cy := ix, iy
-			if ret, _, _ := procGetCursorPosDnd.Call(uintptr(unsafe.Pointer(&pt))); ret != 0 {
-				cx, cy = pt.X, pt.Y
-			}
-			procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(cx-half), uintptr(cy-half), uintptr(initiatorSizeDnd), uintptr(initiatorSizeDnd), swpShowWindowDnd)
-			procSetForegroundWindowDnd.Call(hwnd)
-			procBringWindowToTopDnd.Call(hwnd)
-			procUpdateWindowDnd.Call(hwnd)
-
-			var down dndMouseInput
-			down.Type = inputMouseDnd
-			down.Mi.DwFlags = mouseLeftDownDnd
-			down.Mi.DwExtraInfo = miniKVMInjectedTagDnd
-			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
-		})
-	})
-
-	// 600ms 看门狗：若未命中 Initiator，立即清理窗口并回调失败，绝不残留透明遮罩。
-	time.AfterFunc(600*time.Millisecond, func() {
-		b.mu.Lock()
-		if b.targetGen == gen && b.awaitingLDown {
-			b.awaitingLDown = false
-			cb := b.targetOnEnd
-			b.targetOnEnd = nil
-			b.mu.Unlock()
-			b.postSTA(func() {
-				b.mu.Lock()
-				hwnd := b.initiatorHwnd
-				b.mu.Unlock()
-				if hwnd != 0 {
-					procShowWindowDnd.Call(hwnd, swHideDnd)
-				}
-			})
-			if cb != nil {
-				cb(false, "watchdog timeout: WM_LBUTTONDOWN not received")
-			}
-			return
-		}
-		b.mu.Unlock()
-	})
 	return nil
 }
 
 func (b *windowsBackend) CancelTargetDrag() {
 	b.targetCancel.Store(true)
 	b.mu.Lock()
-	b.awaitingLDown = false
+	started := b.started
 	b.mu.Unlock()
+	if started && b.targetActive.Load() {
+		sendInjectedMouseMove(1, 0)
+	}
 	b.postSTA(func() {
 		b.mu.Lock()
 		hwnd := b.initiatorHwnd
@@ -1475,11 +1480,6 @@ func (b *windowsBackend) CancelTargetDrag() {
 			procShowWindowDnd.Call(hwnd, swHideDnd)
 		}
 	})
-	var up dndMouseInput
-	up.Type = inputMouseDnd
-	up.Mi.DwFlags = mouseLeftUpDnd
-	up.Mi.DwExtraInfo = miniKVMInjectedTagDnd
-	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
 }
 
 func ghostWidthForLabel(label string) int32 {
