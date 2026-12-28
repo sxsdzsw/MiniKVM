@@ -44,6 +44,12 @@ func TestWindowsCOMStructLayouts(t *testing.T) {
 	if got := unsafe.Sizeof(dndPaintStruct{}); got != 72 {
 		t.Fatalf("PAINTSTRUCT size=%d want 72", got)
 	}
+	if got := unsafe.Sizeof(dndGUIThreadInfo{}); got != 72 {
+		t.Fatalf("GUITHREADINFO size=%d want 72", got)
+	}
+	if got := unsafe.Offsetof(dndGUIThreadInfo{}.HwndCapture); got != 24 {
+		t.Fatalf("GUITHREADINFO.HwndCapture offset=%d want 24", got)
+	}
 }
 
 func TestDSQueryContinueDragPhysicalLeftDown(t *testing.T) {

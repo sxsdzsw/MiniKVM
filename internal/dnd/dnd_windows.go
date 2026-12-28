@@ -122,6 +122,8 @@ var (
 	procSetActiveWindowDnd          = user32Dnd.NewProc("SetActiveWindow")
 	procBringWindowToTopDnd         = user32Dnd.NewProc("BringWindowToTop")
 	procReleaseCaptureDnd           = user32Dnd.NewProc("ReleaseCapture")
+	procGetGUIThreadInfoDnd         = user32Dnd.NewProc("GetGUIThreadInfo")
+	procGetAsyncKeyStateDnd         = user32Dnd.NewProc("GetAsyncKeyState")
 	procShowWindowDnd               = user32Dnd.NewProc("ShowWindow")
 	procUpdateWindowDnd        = user32Dnd.NewProc("UpdateWindow")
 	procInvalidateRectDnd      = user32Dnd.NewProc("InvalidateRect")
@@ -239,6 +241,19 @@ type dndPaintStruct struct {
 	FIncUpdate  int32
 	RgbReserved [32]byte
 	_           [4]byte
+}
+
+// GUITHREADINFO on Windows amd64 (exact 72-byte ABI layout).
+type dndGUIThreadInfo struct {
+	CbSize        uint32
+	Flags         uint32
+	HwndActive    uintptr
+	HwndFocus     uintptr
+	HwndCapture   uintptr
+	HwndMenuOwner uintptr
+	HwndMoveSize  uintptr
+	HwndCaret     uintptr
+	RcCaret       dndRect
 }
 
 type dndMouseInput struct {
@@ -1125,6 +1140,40 @@ func sendInjectedMouseMove(dx, dy int32) {
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
 }
 
+func sendInjectedMouseBtn(flag uint32) {
+	var in dndMouseInput
+	in.Type = inputMouseDnd
+	in.Mi.DwFlags = flag
+	in.Mi.DwExtraInfo = miniKVMInjectedTagDnd
+	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+}
+
+func sendInjectedLeftDownUpPair() {
+	var ins [2]dndMouseInput
+	ins[0].Type = inputMouseDnd
+	ins[0].Mi.DwFlags = mouseLeftDownDnd
+	ins[0].Mi.DwExtraInfo = miniKVMInjectedTagDnd
+	ins[1].Type = inputMouseDnd
+	ins[1].Mi.DwFlags = mouseLeftUpDnd
+	ins[1].Mi.DwExtraInfo = miniKVMInjectedTagDnd
+	procSendInputDnd.Call(2, uintptr(unsafe.Pointer(&ins[0])), unsafe.Sizeof(ins[0]))
+}
+
+func isKernelLeftButtonDown() bool {
+	ret, _, _ := procGetAsyncKeyStateDnd.Call(0x01) // VK_LBUTTON
+	return (ret & 0x8000) != 0
+}
+
+func threadHasMouseCapture(tid uintptr) bool {
+	if tid == 0 {
+		return false
+	}
+	var gti dndGUIThreadInfo
+	gti.CbSize = uint32(unsafe.Sizeof(gti))
+	ret, _, _ := procGetGUIThreadInfoDnd.Call(tid, uintptr(unsafe.Pointer(&gti)))
+	return ret != 0 && gti.HwndCapture != 0
+}
+
 func sendInjectedEscape() {
 	var down, up dndKeybdInput
 	down.Type = inputKeybdDnd
@@ -1404,37 +1453,64 @@ func (b *windowsBackend) BeginTargetDrag(_, _ float64, payload Payload, onEnd fu
 			defer procShowWindowDnd.Call(hwnd, swHideDnd)
 		}
 
+		staTid, _, _ := procGetCurrentThreadIdDnd.Call()
+		var syncedLDown atomic.Bool
 		doneCh := make(chan struct{})
 		go func() {
-			// 25ms 后微推 1px 让 Windows 立即渲染原生拖拽图标与「+ 复制」提示。
-			nudgeTimer := time.NewTimer(25 * time.Millisecond)
-			defer nudgeTimer.Stop()
-			ticker := time.NewTicker(15 * time.Millisecond)
+			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
 
 			var releaseSince time.Time
-			nudgeDir := int32(1)
+			sentUp := false
+			sentPair := false
+			nudged := false
+			startedAt := time.Now()
 			for {
 				select {
 				case <-doneCh:
 					return
-				case <-nudgeTimer.C:
-					if !b.targetCancel.Load() && (leftFn == nil || leftFn()) {
-						sendInjectedMouseMove(1, 0)
-					}
 				case <-ticker.C:
 					canceled := b.targetCancel.Load()
 					released := leftFn != nil && !leftFn()
+
+					// 关键：待 DoDragDrop 拿到全局鼠标捕获 (hwndCapture != 0) 后，若内核左键状态仍为 0
+					// （因为物理左键按下是在 Mac 端被 WH_MOUSE_LL 吞掉的），同步补发一次 LEFTDOWN 给 DoDragDrop 内部捕获窗：
+					// 1) 绝不误点桌面/其他窗口；2) 让目标窗口收到正宗 MK_LBUTTON；3) 用户松开物理左键时原生 WM_LBUTTONUP 瞬间触发 Drop，无需再点一下！
+					if !canceled && !released && !syncedLDown.Load() {
+						if threadHasMouseCapture(staTid) {
+							if !isKernelLeftButtonDown() {
+								sendInjectedMouseBtn(mouseLeftDownDnd)
+								syncedLDown.Store(true)
+							}
+							if !nudged {
+								sendInjectedMouseMove(1, 0)
+								nudged = true
+							}
+						} else if !nudged && time.Since(startedAt) >= 25*time.Millisecond {
+							sendInjectedMouseMove(1, 0)
+							nudged = true
+						}
+					}
+
 					if !canceled && !released {
 						continue
 					}
 					if releaseSince.IsZero() {
 						releaseSince = time.Now()
 					}
-					// 当物理左键松手或被取消时，交替 ±1px 唤醒 DoDragDrop 消息循环，确保立即回调 QueryContinueDrag 完成投放/取消。
-					sendInjectedMouseMove(nudgeDir, 0)
-					nudgeDir = -nudgeDir
-					// 极端情况下（如 UIPI 导致未拿到前台捕获）250ms 兜底解卡，防止永久阻塞 STA 线程。
+					// 松手或取消时：ole32 DoDragDrop 仅在按钮事件（而非纯 MOUSEMOVE）时可靠触发 QueryContinueDrag。
+					if !sentUp && (isKernelLeftButtonDown() || syncedLDown.Load()) {
+						sendInjectedMouseBtn(mouseLeftUpDnd)
+						sentUp = true
+						continue
+					}
+					// 若内核左键原本就是 0（或发完 LEFTUP 30ms 后仍未退出），向捕获窗补发成对 [LEFTDOWN, LEFTUP] 瞬间唤醒 Drop/Cancel。
+					if !sentPair && (!sentUp || time.Since(releaseSince) >= 30*time.Millisecond) {
+						sendInjectedLeftDownUpPair()
+						sentPair = true
+						continue
+					}
+					// 极端情况下 250ms 兜底解卡，防止永久阻塞 STA 线程。
 					if time.Since(releaseSince) > 250*time.Millisecond {
 						sendInjectedEscape()
 						return
@@ -1452,8 +1528,13 @@ func (b *windowsBackend) BeginTargetDrag(_, _ float64, payload Payload, onEnd fu
 		)
 		close(doneCh)
 
+		// 若本轮曾注入过 LEFTDOWN 且用户物理左键已松开，确保内核左键状态干净归零。
+		if syncedLDown.Load() && (leftFn == nil || !leftFn()) && isKernelLeftButtonDown() {
+			sendInjectedMouseBtn(mouseLeftUpDnd)
+		}
+
 		if onEnd != nil {
-			detail := fmt.Sprintf("hr=0x%08x effect=%d shell=%v fg=%v q=%d", hr, effect, needRelease, fgOK, b.targetQueryCalls.Load())
+			detail := fmt.Sprintf("hr=0x%08x effect=%d shell=%v fg=%v sync=%v q=%d", hr, effect, needRelease, fgOK, syncedLDown.Load(), b.targetQueryCalls.Load())
 			go onEnd(hr == dragDropSDrop && effect != dropEffectNone, detail)
 		}
 	})
