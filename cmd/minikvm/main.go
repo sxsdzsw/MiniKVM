@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -61,8 +62,11 @@ func main() {
 	}
 
 	input.EnableDPIAwareness()
+	// 启动前自动替换旧托盘进程，确保双击新版后不会静默连到旧版实例。
+	ensureSingleInstance(uiListenAddr)
 
 	app := newMiniKVMApp(ctx)
+	app.SetQuitFunc(stop)
 	go func() {
 		netchan.CleanupOldDragDirs(app.cfg.Clipboard.DownloadDir, 24*time.Hour)
 		netchan.CleanupOldDragDirs(defaultTempFilesDir(), 24*time.Hour)
@@ -75,9 +79,15 @@ func main() {
 		Addr:    uiListenAddr,
 		Handler: mux,
 	}
-	go func() {
-		_ = uiSrv.ListenAndServe()
-	}()
+	if uiLn, err := net.Listen("tcp", uiListenAddr); err == nil {
+		go func() {
+			_ = uiSrv.Serve(uiLn)
+		}()
+	} else {
+		go func() {
+			_ = uiSrv.ListenAndServe()
+		}()
+	}
 	go func() {
 		<-ctx.Done()
 		_ = app.StopService()

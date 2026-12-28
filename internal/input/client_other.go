@@ -10,6 +10,7 @@ func NewClientInjector() *ClientInjector                  { return &ClientInject
 func CheckAccessibility(_ bool) bool                      { return true }
 func (*ClientInjector) SetOnReturnEdge(_ func(float64))                  {}
 func (*ClientInjector) SetOnDragReturnEdge(_ func(float64, float64, float64)) {}
+func (*ClientInjector) SetSuppressReturnEdge(_ bool)                         {}
 func (*ClientInjector) SetDragButtonActive(_ bool)                       {}
 func (*ClientInjector) CurrentCursorPos() (float64, float64)             { return 0, 0 }
 func (*ClientInjector) LeaveForDragHandoff()                             {}

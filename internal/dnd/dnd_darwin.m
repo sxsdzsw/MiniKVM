@@ -151,12 +151,7 @@ static void mk_post_escape_key(void) {
 // ───────────── Initiator View (Target Native Drag Session) ─────────────
 
 @interface MKDragInitiatorView : NSView <NSDraggingSource>
-@property (nonatomic, assign) int pendingKind;
-@property (nonatomic, retain) NSArray<NSString *> *pendingFiles;
-@property (nonatomic, retain) NSData *pendingData;
-@property (nonatomic, assign) BOOL awaitingMouseDown;
 @property (nonatomic, assign) BOOL sessionActive;
-@property (nonatomic, assign) uint64_t generation;
 @end
 
 static NSPanel *gCatcherPanel = nil;
@@ -205,9 +200,7 @@ static NSImage *mk_render_text_badge(NSString *text) {
     (void)session;
     (void)screenPoint;
     self.sessionActive = NO;
-    self.awaitingMouseDown = NO;
     if (gInitiatorPanel != nil) {
-        [gInitiatorPanel setIgnoresMouseEvents:NO];
         [gInitiatorPanel orderOut:nil];
     }
     char detailBuf[64];
@@ -215,18 +208,16 @@ static NSImage *mk_render_text_badge(NSString *text) {
     goDarwinDnDTargetEnded(operation != NSDragOperationNone ? 1 : 0, detailBuf);
 }
 
-- (void)mouseDown:(NSEvent *)event {
-    if (!self.awaitingMouseDown) {
-        return;
-    }
-    self.awaitingMouseDown = NO;
-
+- (void)startDraggingWithKind:(int)kind
+                        files:(NSArray<NSString *> *)files
+                         data:(NSData *)data
+                  screenPoint:(CGPoint)livePt {
     NSMutableArray<NSDraggingItem *> *items = [NSMutableArray array];
-    NSPoint localPt = [self convertPoint:[event locationInWindow] fromView:nil];
+    NSPoint localPt = NSMakePoint(kMKInitiatorSize * 0.5, kMKInitiatorSize * 0.5);
 
-    if (self.pendingKind == kMKDragFiles && self.pendingFiles != nil) {
+    if (kind == kMKDragFiles && files != nil) {
         CGFloat offset = 0.0;
-        for (NSString *path in self.pendingFiles) {
+        for (NSString *path in files) {
             NSURL *url = [NSURL fileURLWithPath:path];
             if (url == nil) continue;
             NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];
@@ -241,10 +232,10 @@ static NSImage *mk_render_text_badge(NSString *text) {
             [item release];
             offset += 4.0;
         }
-    } else if (self.pendingKind == kMKDragImage && self.pendingData != nil) {
+    } else if (kind == kMKDragImage && data != nil) {
         NSPasteboardItem *pbItem = [[NSPasteboardItem alloc] init];
-        [pbItem setData:self.pendingData forType:NSPasteboardTypePNG];
-        NSImage *img = [[NSImage alloc] initWithData:self.pendingData];
+        [pbItem setData:data forType:NSPasteboardTypePNG];
+        NSImage *img = [[NSImage alloc] initWithData:data];
         if (img != nil) {
             NSData *tiff = [img TIFFRepresentation];
             if (tiff != nil) {
@@ -265,8 +256,8 @@ static NSImage *mk_render_text_badge(NSString *text) {
         [item release];
         [img release];
         [pbItem release];
-    } else if (self.pendingKind == kMKDragText && self.pendingData != nil) {
-        NSString *text = [[NSString alloc] initWithData:self.pendingData encoding:NSUTF8StringEncoding];
+    } else if (kind == kMKDragText && data != nil) {
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (text != nil && [text length] > 0) {
             NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:text];
             NSImage *badge = mk_render_text_badge(text);
@@ -285,17 +276,29 @@ static NSImage *mk_render_text_badge(NSString *text) {
         return;
     }
 
-    self.sessionActive = YES;
-    // 启动拖拽后立刻让 Initiator 透明面板透传鼠标，避免遮挡目标窗口，但不 orderOut 以免打断 session。
-    if (gInitiatorPanel != nil) {
-        [gInitiatorPanel setIgnoresMouseEvents:YES];
+    NSEvent *synEv = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                        location:localPt
+                                   modifierFlags:0
+                                       timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                    windowNumber:[gInitiatorPanel windowNumber]
+                                         context:nil
+                                     eventNumber:0
+                                      clickCount:1
+                                        pressure:1.0];
+    if (synEv == nil) {
+        if (gInitiatorPanel != nil) {
+            [gInitiatorPanel orderOut:nil];
+        }
+        goDarwinDnDTargetEnded(0, "failed to synthesize NSEvent");
+        return;
     }
-    [self beginDraggingSessionWithItems:items event:event source:self];
+
+    self.sessionActive = YES;
+    [self beginDraggingSessionWithItems:items event:synEv source:self];
 
     // 紧接着微推 2pt LeftMouseDragged，使 macOS 立即浮现拖拽文件图标预览跟随鼠标。
-    CGPoint curPt = CGEventGetLocation([event CGEvent]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        CGPoint moved = CGPointMake(curPt.x + 2.0, curPt.y);
+        CGPoint moved = CGPointMake(livePt.x + 2.0, livePt.y);
         CGEventRef dragEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, moved, kCGMouseButtonLeft);
         if (dragEv != NULL) {
             CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, kMKDndEventTag);
@@ -447,53 +450,21 @@ int mk_dnd_begin_target(double cgX, double cgY, int kind, const char *filesNewli
 
     dispatch_async(dispatch_get_main_queue(), ^{
         mk_ensure_panels_on_main();
-        gInitiatorView.pendingKind = kind;
-        gInitiatorView.pendingFiles = filesCopy;
-        gInitiatorView.pendingData = dataCopy;
-        if (filesCopy != nil) [filesCopy release];
-        if (dataCopy != nil) [dataCopy release];
 
-        gInitiatorView.generation += 1;
-        uint64_t gen = gInitiatorView.generation;
-        gInitiatorView.awaitingMouseDown = YES;
-        gInitiatorView.sessionActive = NO;
-
-        [gInitiatorPanel setIgnoresMouseEvents:NO];
-        [gInitiatorPanel setFrame:mk_panel_rect_for_cg_point(cgX, cgY, kMKInitiatorSize) display:NO];
+        CGPoint livePt = CGPointMake(cgX, cgY);
+        CGEventRef posEv = CGEventCreate(NULL);
+        if (posEv != NULL) {
+            livePt = CGEventGetLocation(posEv);
+            CFRelease(posEv);
+        }
+        // 全程保持鼠标穿透，直接用合成 NSEvent 启动 NSDraggingSession，不再依赖 WindowServer 投递 mouseDown。
+        [gInitiatorPanel setIgnoresMouseEvents:YES];
+        [gInitiatorPanel setFrame:mk_panel_rect_for_cg_point(livePt.x, livePt.y, kMKInitiatorSize) display:NO];
         [gInitiatorPanel orderFrontRegardless];
 
-        // 稍等 WindowServer 完成面板呈现，重新读取实时光标位置并居中面板后再注入合成左键按下。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (gInitiatorView.generation != gen || !gInitiatorView.awaitingMouseDown) {
-                return;
-            }
-            CGPoint livePt = CGPointMake(cgX, cgY);
-            CGEventRef posEv = CGEventCreate(NULL);
-            if (posEv != NULL) {
-                livePt = CGEventGetLocation(posEv);
-                CFRelease(posEv);
-            }
-            [gInitiatorPanel setFrame:mk_panel_rect_for_cg_point(livePt.x, livePt.y, kMKInitiatorSize) display:NO];
-            [gInitiatorPanel orderFrontRegardless];
-
-            CGEventRef downEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, livePt, kCGMouseButtonLeft);
-            if (downEv != NULL) {
-                CGEventSetIntegerValueField(downEv, kCGEventSourceUserData, kMKDndEventTag);
-                CGEventSetIntegerValueField(downEv, kCGMouseEventClickState, 1);
-                CGEventPost(kCGHIDEventTap, downEv);
-                CFRelease(downEv);
-            }
-        });
-
-        // 看门狗：若 600ms 内未成功拉起原生拖拽会话，自动隐藏面板并通知上层回退，避免残留透明遮罩。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (gInitiatorView.generation == gen && gInitiatorView.awaitingMouseDown && !gInitiatorView.sessionActive) {
-                gInitiatorView.awaitingMouseDown = NO;
-                [gInitiatorPanel setIgnoresMouseEvents:NO];
-                [gInitiatorPanel orderOut:nil];
-                goDarwinDnDTargetEnded(0, "watchdog timeout: mouseDown not received");
-            }
-        });
+        [gInitiatorView startDraggingWithKind:kind files:filesCopy data:dataCopy screenPoint:livePt];
+        if (filesCopy != nil) [filesCopy release];
+        if (dataCopy != nil) [dataCopy release];
     });
     return 0;
 }
@@ -501,10 +472,9 @@ int mk_dnd_begin_target(double cgX, double cgY, int kind, const char *filesNewli
 void mk_dnd_cancel_target(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gInitiatorView != nil) {
-            gInitiatorView.awaitingMouseDown = NO;
+            gInitiatorView.sessionActive = NO;
         }
         if (gInitiatorPanel != nil) {
-            [gInitiatorPanel setIgnoresMouseEvents:NO];
             [gInitiatorPanel orderOut:nil];
         }
         mk_post_escape_key();

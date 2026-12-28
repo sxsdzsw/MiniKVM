@@ -1583,7 +1583,7 @@ func (b *windowsBackend) PerformDropPasteAt(x, y float64) {
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
 
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
 
 	keys := [4]dndKeybdInput{}
 	keys[0].Type = inputKeybdDnd
@@ -1606,5 +1606,8 @@ func (b *windowsBackend) PerformDropPasteAt(x, y float64) {
 
 	for i := range keys {
 		procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&keys[i])), unsafe.Sizeof(keys[i]))
+		if i < len(keys)-1 {
+			time.Sleep(15 * time.Millisecond)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,10 +17,11 @@ import (
 )
 
 const (
-	dragProbeTimeout    = 140 * time.Millisecond
-	dragDownloadTimeout = 25 * time.Second
-	ghostTrackInterval  = 16 * time.Millisecond
-	ghostTrackTimeout   = 30 * time.Second
+	dragProbeTimeout            = 140 * time.Millisecond
+	dragDownloadTimeout         = 25 * time.Second
+	ghostTrackInterval          = 16 * time.Millisecond
+	ghostTrackTimeout           = 30 * time.Second
+	nativeEarlyFallbackWindow   = 400 * time.Millisecond
 )
 
 func (a *miniKVMApp) dragSettings() (enabled bool, maxDirectMB int, downloadDir string, clipMaxMB int, mode string) {
@@ -195,6 +197,157 @@ func writeDragFallbackClipboard(cm *clip.Manager, payload dnd.Payload) error {
 type ghostMaterializeResult struct {
 	payload dnd.Payload
 	err     error
+}
+
+// runGhostPasteWithPayload 在载荷已经下载就绪的前提下运行方案 A 跟手气泡并松手自动粘贴。
+// 同时用于方案 B 原生拖拽秒退（如遇到 UIPI/前景锁）且用户仍按住左键时的无缝接力兜底。
+func runGhostPasteWithPayload(
+	ctx context.Context,
+	dndBe dnd.Backend,
+	ev proto.DragEnterEvent,
+	payload dnd.Payload,
+	startX, startY float64,
+	isLeftDown func() bool,
+	getCursorPos func() (float64, float64),
+	writeClip func(dnd.Payload) error,
+	sendEnd func(proto.DragEndEvent),
+	logf func(string, ...any),
+) {
+	if werr := writeClip(payload); werr != nil {
+		logf("写入剪贴板失败: %v", werr)
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: werr.Error()})
+		return
+	}
+	if !isLeftDown() {
+		logf("拖放内容已就绪（已提前松手），已写入本机剪贴板，按粘贴即可使用 (%s)", describeDragEvent(ev))
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+		return
+	}
+
+	label := shortDragLabel(ev)
+	lastX, lastY := startX, startY
+	if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
+		lastX, lastY = cx, cy
+	}
+
+	if dndBe != nil {
+		dndBe.ShowGhost(lastX, lastY, "📄 "+label+" · 松手自动粘贴")
+		defer dndBe.HideGhost()
+	}
+
+	ticker := time.NewTicker(ghostTrackInterval)
+	defer ticker.Stop()
+
+	timeout := time.NewTimer(ghostTrackTimeout)
+	defer timeout.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timeout.C:
+			if dndBe != nil {
+				dndBe.HideGhost()
+			}
+			logf("跟手拖放超时，内容已在剪贴板可直接粘贴 (%s)", describeDragEvent(ev))
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "ghost_timeout"})
+			return
+		case <-ticker.C:
+			if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
+				lastX, lastY = cx, cy
+			}
+			if !isLeftDown() {
+				if dndBe != nil {
+					dndBe.HideGhost()
+					dndBe.PerformDropPasteAt(lastX, lastY)
+				}
+				logf("跟手拖放已在落点自动粘贴 ✓ (%s)", describeDragEvent(ev))
+				sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "ghost_paste"})
+				return
+			}
+			if dndBe != nil {
+				dndBe.MoveGhost(lastX, lastY)
+			}
+		}
+	}
+}
+
+// runNativeTargetWithAutoFallback 尝试拉起系统原生拖拽（方案 B）；
+// 若原生会话因系统前景锁/UIPI 等原因在 400ms 内秒退且用户手指仍按住左键，则无缝接力至跟手气泡自动粘贴（方案 A）。
+func runNativeTargetWithAutoFallback(
+	ctx context.Context,
+	dndBe dnd.Backend,
+	ev proto.DragEnterEvent,
+	payload dnd.Payload,
+	startX, startY float64,
+	isLeftDown func() bool,
+	getCursorPos func() (float64, float64),
+	writeClip func(dnd.Payload) error,
+	sendEnd func(proto.DragEndEvent),
+	onNativeStart func(stillActive func() bool),
+	onNativeAbort func(),
+	onDone func(),
+	logf func(string, ...any),
+) {
+	var finishOnce sync.Once
+	finish := func() {
+		finishOnce.Do(func() {
+			if onDone != nil {
+				onDone()
+			}
+		})
+	}
+
+	var nativeRunning atomic.Bool
+	nativeRunning.Store(true)
+	startedAt := time.Now()
+
+	handoffOrClip := func(reason string) {
+		nativeRunning.Store(false)
+		if onNativeAbort != nil {
+			onNativeAbort()
+		}
+		if isLeftDown() {
+			logf("原生拖拽未接管 [%s]，已自动切换跟手气泡接力，继续移至目标位置松手即可自动粘贴 (%s)", reason, describeDragEvent(ev))
+			runGhostPasteWithPayload(
+				ctx, dndBe, ev, payload, startX, startY,
+				isLeftDown, getCursorPos, writeClip, sendEnd, logf,
+			)
+			finish()
+			return
+		}
+		_ = writeClip(payload)
+		logf("跨屏拖放已结束 [%s]（内容已放入剪贴板可直接粘贴）", reason)
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback:" + reason})
+		finish()
+	}
+
+	logf("已在本机发起原生拖拽，请继续移动鼠标到目标文件夹/应用并松手投放 (%s)", describeDragEvent(ev))
+	err := dndBe.BeginTargetDrag(startX, startY, payload, func(completed bool, detail string) {
+		nativeRunning.Store(false)
+		if completed {
+			logf("跨屏拖放投放完成 ✓ (%s | %s)", describeDragEvent(ev), detail)
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: detail})
+			finish()
+			return
+		}
+		if time.Since(startedAt) < nativeEarlyFallbackWindow && isLeftDown() {
+			handoffOrClip(detail)
+			return
+		}
+		// 若未投放到有效窗口（如已提前松手或按 Esc 取消），同步放进本机剪贴板兜底防止白传。
+		_ = writeClip(payload)
+		logf("跨屏拖放已结束 [%s]（如未落入目标窗口，内容已放入剪贴板可直接粘贴）", detail)
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: detail})
+		finish()
+	})
+	if err != nil {
+		handoffOrClip(err.Error())
+		return
+	}
+	if onNativeStart != nil {
+		onNativeStart(nativeRunning.Load)
+	}
 }
 
 // runGhostPasteTarget implements Scheme A ("ghost_paste"):
@@ -426,32 +579,29 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 	entryX, entryY := a.switchToLocalForDrag(retEdge, ev.EntryNormY)
 	a.addLog("收到来自 %s 的跨屏拖放：%s（模式=%s），正在准备投放...", peer.DeviceID, describeDragEvent(ev), mode)
 
+	isLeftDown := func() bool {
+		if hook != nil {
+			return hook.IsLocalLeftButtonDown()
+		}
+		return false
+	}
+	getCursorPos := func() (float64, float64) {
+		if hook != nil {
+			return hook.LocalCursorPos()
+		}
+		return entryX, entryY
+	}
+	writeClip := func(p dnd.Payload) error {
+		return writeDragFallbackClipboard(cm, p)
+	}
+	sendEnd := func(endEv proto.DragEndEvent) {
+		_ = peer.SendJSONAsync(proto.PacketDragEnd, endEv)
+	}
+
 	if mode == "ghost_paste" && dndBe != nil {
 		runGhostPasteTarget(
-			ctx,
-			dndBe,
-			ev,
-			entryX, entryY,
-			func() bool {
-				if hook != nil {
-					return hook.IsLocalLeftButtonDown()
-				}
-				return false
-			},
-			func() (float64, float64) {
-				if hook != nil {
-					return hook.LocalCursorPos()
-				}
-				return entryX, entryY
-			},
-			a.materializeDragPayload,
-			func(p dnd.Payload) error {
-				return writeDragFallbackClipboard(cm, p)
-			},
-			func(endEv proto.DragEndEvent) {
-				_ = peer.SendJSONAsync(proto.PacketDragEnd, endEv)
-			},
-			a.addLog,
+			ctx, dndBe, ev, entryX, entryY,
+			isLeftDown, getCursorPos, a.materializeDragPayload, writeClip, sendEnd, a.addLog,
 		)
 		return
 	}
@@ -459,53 +609,42 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 	payload, fallbackOnly, err := a.materializeDragPayload(ctx, ev)
 	if err != nil {
 		a.addLog("拉取跨屏拖放内容失败: %v", err)
-		_ = peer.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
 		return
 	}
 
 	if fallbackOnly || dndBe == nil {
-		if werr := writeDragFallbackClipboard(cm, payload); werr != nil {
+		if werr := writeClip(payload); werr != nil {
 			a.addLog("写入剪贴板兜底失败: %v", werr)
 		} else {
 			a.addLog("大文件已后台拉取完成并写入本机剪贴板，按粘贴即可使用 (%s)", describeDragEvent(ev))
 		}
-		_ = peer.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
 		return
 	}
 
 	// 下载完成后实时核验物理左键状态与最新光标位置：
-	// 若用户已提前松手则直接转剪贴板兜底，否则在最新光标位置启动原生拖拽。
+	// 若用户已提前松手则直接转剪贴板兜底，否则在最新光标位置启动原生拖拽（秒退自动无缝接力跟手气泡）。
 	if hook != nil {
-		if !hook.IsLocalLeftButtonDown() {
-			if werr := writeDragFallbackClipboard(cm, payload); werr != nil {
+		if !isLeftDown() {
+			if werr := writeClip(payload); werr != nil {
 				a.addLog("写入剪贴板兜底失败: %v", werr)
 			} else {
 				a.addLog("拖放内容已就绪（已提前松手），已放入本机剪贴板可直接粘贴 (%s)", describeDragEvent(ev))
 			}
-			_ = peer.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
 			return
 		}
-		if cx, cy := hook.LocalCursorPos(); cx != 0 || cy != 0 {
+		if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
 			entryX, entryY = cx, cy
 		}
 	}
 
-	a.addLog("已在本机发起原生拖拽，请继续移动鼠标到目标文件夹/应用并松手投放 (%s)", describeDragEvent(ev))
-	err = dndBe.BeginTargetDrag(entryX, entryY, payload, func(completed bool, detail string) {
-		if completed {
-			a.addLog("跨屏拖放投放完成 ✓ (%s | %s)", describeDragEvent(ev), detail)
-		} else {
-			// 若未投放到有效窗口（如已提前松手），同步放进本机剪贴板兜底防止白传。
-			_ = writeDragFallbackClipboard(cm, payload)
-			a.addLog("跨屏拖放已结束 [%s]（如未落入目标窗口，内容已放入剪贴板可直接粘贴）", detail)
-		}
-		_ = peer.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: completed, Reason: detail})
-	})
-	if err != nil {
-		_ = writeDragFallbackClipboard(cm, payload)
-		a.addLog("发起本机原生拖拽失败 (%v)，已放入剪贴板可直接粘贴", err)
-		_ = peer.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
-	}
+	runNativeTargetWithAutoFallback(
+		ctx, dndBe, ev, payload, entryX, entryY,
+		isLeftDown, getCursorPos, writeClip, sendEnd,
+		nil, nil, nil, a.addLog,
+	)
 }
 
 // handleClientDragReturnEdge probes a drag hitting the Client's return edge toward Master.
@@ -577,41 +716,36 @@ func (a *miniKVMApp) handleClientDragEnter(
 	a.mu.Unlock()
 
 	dragReleasedFlag.Store(false)
+	// 整个接收与投放期间禁止空手回边把焦点弹回主控端，防止下载或跟手气泡中途被打断。
+	injector.SetSuppressReturnEdge(true)
 	a.addLog("收到来自 %s 的跨屏拖放：%s（模式=%s），正在准备投放...", ev.OriginDeviceID, describeDragEvent(ev), mode)
 
+	isLeftDown := func() bool { return !dragReleasedFlag.Load() }
+	writeClip := func(p dnd.Payload) error { return writeDragFallbackClipboard(cm, p) }
+	sendEnd := func(endEv proto.DragEndEvent) { _ = tcpClient.SendJSONAsync(proto.PacketDragEnd, endEv) }
+
 	if mode == "ghost_paste" && dndBe != nil {
+		defer injector.SetSuppressReturnEdge(false)
 		cx, cy := injector.CurrentCursorPos()
 		runGhostPasteTarget(
-			ctx,
-			dndBe,
-			ev,
-			cx, cy,
-			func() bool {
-				return !dragReleasedFlag.Load()
-			},
-			injector.CurrentCursorPos,
-			a.materializeDragPayload,
-			func(p dnd.Payload) error {
-				return writeDragFallbackClipboard(cm, p)
-			},
-			func(endEv proto.DragEndEvent) {
-				_ = tcpClient.SendJSONAsync(proto.PacketDragEnd, endEv)
-			},
-			a.addLog,
+			ctx, dndBe, ev, cx, cy,
+			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayload, writeClip, sendEnd, a.addLog,
 		)
 		return
 	}
 
 	payload, fallbackOnly, err := a.materializeDragPayload(ctx, ev)
 	if err != nil {
+		injector.SetSuppressReturnEdge(false)
 		a.addLog("拉取跨屏拖放内容失败: %v", err)
-		_ = tcpClient.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
 		return
 	}
 
 	// 如果文件超过直拖阈值，或在下载期间用户已经提前松开左键，直接写入剪贴板兜底绝不丢文件。
 	if fallbackOnly || dragReleasedFlag.Load() || dndBe == nil {
-		if werr := writeDragFallbackClipboard(cm, payload); werr != nil {
+		injector.SetSuppressReturnEdge(false)
+		if werr := writeClip(payload); werr != nil {
 			a.addLog("写入剪贴板兜底失败: %v", werr)
 		} else {
 			reason := "已提前松开鼠标"
@@ -620,35 +754,30 @@ func (a *miniKVMApp) handleClientDragEnter(
 			}
 			a.addLog("拖放内容已就绪（%s），已写入本机剪贴板，按粘贴即可使用 (%s)", reason, describeDragEvent(ev))
 		}
-		_ = tcpClient.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
 		return
 	}
 
 	cx, cy := injector.CurrentCursorPos()
-	a.addLog("已在本机发起原生拖拽，请继续移动鼠标到目标文件夹/应用并松手投放 (%s)", describeDragEvent(ev))
-	err = dndBe.BeginTargetDrag(cx, cy, payload, func(completed bool, detail string) {
-		injector.SetDragButtonActive(false)
-		if completed {
-			a.addLog("跨屏拖放投放完成 ✓ (%s | %s)", describeDragEvent(ev), detail)
-		} else {
-			_ = writeDragFallbackClipboard(cm, payload)
-			a.addLog("跨屏拖放已结束 [%s]（如未落入目标窗口，内容已放入剪贴板可直接粘贴）", detail)
-		}
-		_ = tcpClient.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: completed, Reason: detail})
-	})
-	if err != nil {
-		injector.SetDragButtonActive(false)
-		_ = writeDragFallbackClipboard(cm, payload)
-		a.addLog("发起原生拖拽失败 (%v)，已放入剪贴板可直接粘贴", err)
-		_ = tcpClient.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
-		return
-	}
-	// 等 Initiator 完成合成左键按下（25ms）后再开启 Client 拖拽移动态，避免提前发出的 Dragged 事件竞态。
-	time.AfterFunc(30*time.Millisecond, func() {
-		if !dragReleasedFlag.Load() {
-			injector.SetDragButtonActive(true)
-		}
-	})
+	runNativeTargetWithAutoFallback(
+		ctx, dndBe, ev, payload, cx, cy,
+		isLeftDown, injector.CurrentCursorPos, writeClip, sendEnd,
+		func(stillActive func() bool) {
+			time.AfterFunc(25*time.Millisecond, func() {
+				if stillActive() && !dragReleasedFlag.Load() {
+					injector.SetDragButtonActive(true)
+				}
+			})
+		},
+		func() {
+			injector.SetDragButtonActive(false)
+		},
+		func() {
+			injector.SetDragButtonActive(false)
+			injector.SetSuppressReturnEdge(false)
+		},
+		a.addLog,
+	)
 }
 
 func sanitizeEdgeForLog(edge string) string {

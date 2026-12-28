@@ -30,6 +30,7 @@ type SettingsView struct {
 }
 
 type StatusResponse struct {
+	Version         string        `json:"version"`
 	AppOS           string        `json:"app_os"` // "windows" or "darwin"
 	ComputerName    string        `json:"computer_name"`
 	Mode            string        `json:"mode"` // "server" or "client"
@@ -64,6 +65,7 @@ type Controller interface {
 	FocusDevice(deviceID string)
 	LockAll()
 	ClearLogs()
+	RequestQuit()
 }
 
 // RegisterRoutes attaches the Deskflow-style unified desktop UI and REST API.
@@ -246,6 +248,16 @@ func RegisterRoutes(mux *http.ServeMux, ctrl Controller) {
 		}
 		ctrl.ClearLogs()
 		writeJSON(w, ctrl.GetStatus())
+	})
+
+	mux.HandleFunc("/api/quit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+		go ctrl.RequestQuit()
 	})
 
 	mux.HandleFunc("/api/unlock/credential", func(w http.ResponseWriter, r *http.Request) {
@@ -1171,10 +1183,14 @@ function render(s) {
 
   document.getElementById('statusDot').className = 'status-dot ' + (s.running ? 'run' : 'idle');
   document.getElementById('statusText').textContent = s.status_text || (s.running ? 'MiniKVM 正在运行' : 'MiniKVM 未在运行');
+  const verTag = s.version ? ('v' + s.version) : '';
+  if (verTag) {
+    document.title = 'MiniKVM ' + verTag;
+  }
   if (s.mode === 'server' && s.running) {
-    document.getElementById('statusRight').textContent = '当前焦点: ' + (s.active_focus === 'windows' ? s.computer_name : s.active_focus);
+    document.getElementById('statusRight').textContent = (verTag ? verTag + ' · ' : '') + '当前焦点: ' + (s.active_focus === 'windows' ? s.computer_name : s.active_focus);
   } else {
-    document.getElementById('statusRight').textContent = '';
+    document.getElementById('statusRight').textContent = verTag;
   }
 
   renderGrid5x3(s);

@@ -178,8 +178,12 @@ func (a *miniKVMApp) startServerCore() error {
 				}
 			case proto.PacketDragEnd:
 				var ev proto.DragEndEvent
-				if err := json.Unmarshal(payload, &ev); err == nil && !ev.Completed && ev.Reason != "" {
-					a.addLog("对端拖放反馈: %s", ev.Reason)
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					if ev.Completed {
+						a.addLog("对端拖放完成 ✓ (%s)", ev.Reason)
+					} else if ev.Reason != "" {
+						a.addLog("对端拖放反馈: %s", ev.Reason)
+					}
 				}
 			case proto.PacketUnlockHint:
 				var ev proto.UnlockHintEvent
@@ -203,8 +207,8 @@ func (a *miniKVMApp) startServerCore() error {
 		}
 	}()
 
-	tray.SetStatus("MK", fmt.Sprintf("MiniKVM 服务器 (%s) — 运行中", a.lanIP))
-	a.addLog("MiniKVM 服务器已启动 | 本机 IP: %s", a.lanIP)
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM v%s 服务器 (%s) — 运行中", appVersion, a.lanIP))
+	a.addLog("MiniKVM v%s 服务器已启动 | 本机 IP: %s", appVersion, a.lanIP)
 	return nil
 }
 

@@ -216,8 +216,12 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 				}
 			case proto.PacketDragEnd:
 				var ev proto.DragEndEvent
-				if err := json.Unmarshal(payload, &ev); err == nil && !ev.Completed && ev.Reason != "" {
-					a.addLog("主控端拖放反馈: %s", ev.Reason)
+				if err := json.Unmarshal(payload, &ev); err == nil {
+					if ev.Completed {
+						a.addLog("主控端拖放完成 ✓ (%s)", ev.Reason)
+					} else if ev.Reason != "" {
+						a.addLog("主控端拖放反馈: %s", ev.Reason)
+					}
 				}
 			case proto.PacketClipSync:
 				var ev proto.ClipSyncEvent
@@ -231,7 +235,7 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 		})
 	}()
 
-	tray.SetStatus("MK", fmt.Sprintf("MiniKVM 客户端 -> %s", masterIP))
-	a.addLog("正在连接服务器 %s (本机 IP: %s)...", masterTCP, localIP)
+	tray.SetStatus("MK", fmt.Sprintf("MiniKVM v%s 客户端 -> %s", appVersion, masterIP))
+	a.addLog("MiniKVM v%s 正在连接服务器 %s (本机 IP: %s)...", appVersion, masterTCP, localIP)
 	return nil
 }

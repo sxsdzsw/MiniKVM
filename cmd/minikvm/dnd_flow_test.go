@@ -125,6 +125,7 @@ type mockDnDBackend struct {
 	movedCount   int
 	hideCount    int
 	dropPastePts [][2]float64
+	beginFn      func(x, y float64, payload dnd.Payload, onEnd func(bool, string)) error
 }
 
 func (m *mockDnDBackend) Start(context.Context) error                            { return nil }
@@ -134,7 +135,10 @@ func (m *mockDnDBackend) ProbeCapture(float64, float64, time.Duration) (dnd.Payl
 	return dnd.Payload{}, false
 }
 func (m *mockDnDBackend) CancelSourceDrag() {}
-func (m *mockDnDBackend) BeginTargetDrag(float64, float64, dnd.Payload, func(bool, string)) error {
+func (m *mockDnDBackend) BeginTargetDrag(x, y float64, payload dnd.Payload, onEnd func(bool, string)) error {
+	if m.beginFn != nil {
+		return m.beginFn(x, y, payload, onEnd)
+	}
 	return nil
 }
 func (m *mockDnDBackend) CancelTargetDrag() {}
@@ -310,5 +314,128 @@ func TestGhostPasteTargetEarlyReleaseNoBlindPaste(t *testing.T) {
 	}
 	if mockBe.hideCount == 0 {
 		t.Fatal("expected HideGhost to be called on early release")
+	}
+}
+
+func TestNativeDragFallbackToGhostPasteWhenEarlyFailAndStillHeld(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	mockBe := &mockDnDBackend{
+		beginFn: func(_, _ float64, _ dnd.Payload, onEnd func(bool, string)) error {
+			// 模拟原生拖拽因 UIPI / 前台锁在 20ms 内秒退。
+			time.AfterFunc(20*time.Millisecond, func() {
+				onEnd(false, "hr=0x00040101 effect=0 fg=false q=0")
+			})
+			return nil
+		},
+	}
+	ev := proto.DragEnterEvent{
+		DragID: "drag-fallback-1",
+		Kind:   proto.ClipKindFiles,
+		Files:  []proto.FileMeta{{Name: "11.zip", Size: 640000}},
+	}
+	payload := dnd.Payload{Kind: proto.ClipKindFiles, Files: []string{"/tmp/11.zip"}}
+
+	var leftDown atomic.Bool
+	leftDown.Store(true)
+	var curX, curY atomic.Int64
+	curX.Store(200)
+	curY.Store(200)
+
+	var clipWritten atomic.Bool
+	var aborted atomic.Bool
+	var finished atomic.Bool
+	var endEv proto.DragEndEvent
+	done := make(chan struct{})
+
+	runNativeTargetWithAutoFallback(
+		ctx, mockBe, ev, payload, 200, 200,
+		func() bool { return leftDown.Load() },
+		func() (float64, float64) { return float64(curX.Load()), float64(curY.Load()) },
+		func(dnd.Payload) error { clipWritten.Store(true); return nil },
+		func(e proto.DragEndEvent) { endEv = e },
+		nil,
+		func() { aborted.Store(true) },
+		func() { finished.Store(true); close(done) },
+		func(string, ...any) {},
+	)
+
+	// 等原生秒退并无缝接力至跟手气泡后，移动鼠标至目标文件夹再松手。
+	time.Sleep(80 * time.Millisecond)
+	curX.Store(640)
+	curY.Store(420)
+	time.Sleep(30 * time.Millisecond)
+	leftDown.Store(false)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("auto fallback to ghost paste timed out")
+	}
+
+	if !aborted.Load() || !finished.Load() || !clipWritten.Load() {
+		t.Fatalf("expected abort+clip+finish, got aborted=%v finished=%v clip=%v", aborted.Load(), finished.Load(), clipWritten.Load())
+	}
+	if !endEv.Completed || endEv.Reason != "ghost_paste" {
+		t.Fatalf("expected Completed=true ghost_paste, got %+v", endEv)
+	}
+	mockBe.mu.Lock()
+	defer mockBe.mu.Unlock()
+	if len(mockBe.dropPastePts) != 1 || mockBe.dropPastePts[0][0] != 640 || mockBe.dropPastePts[0][1] != 420 {
+		t.Fatalf("expected PerformDropPasteAt(640, 420), got %v", mockBe.dropPastePts)
+	}
+}
+
+func TestNativeDragEarlyFailAfterReleaseOnlyClipboardFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	mockBe := &mockDnDBackend{
+		beginFn: func(_, _ float64, _ dnd.Payload, onEnd func(bool, string)) error {
+			time.AfterFunc(20*time.Millisecond, func() {
+				onEnd(false, "released before DoDragDrop")
+			})
+			return nil
+		},
+	}
+	ev := proto.DragEnterEvent{
+		DragID: "drag-fallback-2",
+		Kind:   proto.ClipKindFiles,
+		Files:  []proto.FileMeta{{Name: "11.zip", Size: 640000}},
+	}
+	payload := dnd.Payload{Kind: proto.ClipKindFiles, Files: []string{"/tmp/11.zip"}}
+
+	var clipWritten atomic.Bool
+	var endEv proto.DragEndEvent
+	done := make(chan struct{})
+
+	runNativeTargetWithAutoFallback(
+		ctx, mockBe, ev, payload, 100, 100,
+		func() bool { return false }, // 已提前松手
+		func() (float64, float64) { return 100, 100 },
+		func(dnd.Payload) error { clipWritten.Store(true); return nil },
+		func(e proto.DragEndEvent) { endEv = e },
+		nil, nil,
+		func() { close(done) },
+		func(string, ...any) {},
+	)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("early release fallback timed out")
+	}
+
+	if !clipWritten.Load() {
+		t.Fatal("expected clipboard fallback to be written")
+	}
+	if endEv.Completed {
+		t.Fatalf("expected Completed=false when native ended after release, got %+v", endEv)
+	}
+	mockBe.mu.Lock()
+	defer mockBe.mu.Unlock()
+	if len(mockBe.dropPastePts) != 0 {
+		t.Fatalf("must NOT blind paste after early release, got %v", mockBe.dropPastePts)
 	}
 }

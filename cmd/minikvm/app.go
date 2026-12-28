@@ -24,6 +24,7 @@ import (
 )
 
 const (
+	appVersion           = "1.1.1"
 	defaultLANSecret     = "minikvm-lan-default"
 	uiListenAddr         = "127.0.0.1:24803"
 	currentConfigVersion = 2
@@ -60,6 +61,7 @@ type miniKVMApp struct {
 	logs              []string
 
 	// Active service cancel + handles
+	onQuit    func()
 	svcCancel context.CancelFunc
 	tcpSrv    *netchan.ControlServer
 	tcpCli    *netchan.ControlClient
@@ -225,6 +227,7 @@ func (a *miniKVMApp) GetStatus() webui.StatusResponse {
 	logsCopy := append([]string(nil), a.logs...)
 	unlockSt := a.unlockMgr.Status()
 	return webui.StatusResponse{
+		Version:         appVersion,
 		AppOS:           runtime.GOOS,
 		ComputerName:    a.computerName,
 		Mode:            a.mode,
@@ -507,4 +510,19 @@ func (a *miniKVMApp) ClearLogs() {
 	a.mu.Lock()
 	a.logs = nil
 	a.mu.Unlock()
+}
+
+func (a *miniKVMApp) SetQuitFunc(fn func()) {
+	a.mu.Lock()
+	a.onQuit = fn
+	a.mu.Unlock()
+}
+
+func (a *miniKVMApp) RequestQuit() {
+	a.mu.Lock()
+	fn := a.onQuit
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }

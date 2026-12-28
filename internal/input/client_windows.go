@@ -96,9 +96,10 @@ type ClientInjector struct {
 	savedX           int32
 	savedY           int32
 	hasSavedPos      bool
-	onReturnEdge     func(normY float64)
-	onDragReturnEdge func(normY, screenX, screenY float64)
-	dragProbeUntil   time.Time
+	onReturnEdge       func(normY float64)
+	onDragReturnEdge   func(normY, screenX, screenY float64)
+	dragProbeUntil     time.Time
+	suppressReturnEdge bool
 }
 
 func NewClientInjector() *ClientInjector {
@@ -161,6 +162,13 @@ func (c *ClientInjector) SetOnReturnEdge(fn func(normY float64)) {
 func (c *ClientInjector) SetOnDragReturnEdge(fn func(normY, screenX, screenY float64)) {
 	c.mu.Lock()
 	c.onDragReturnEdge = fn
+	c.mu.Unlock()
+}
+
+// SetSuppressReturnEdge 在接收跨屏拖放期间抑制空手回边弹回，避免下载或跟手气泡期间焦点被误切回主控端。
+func (c *ClientInjector) SetSuppressReturnEdge(suppress bool) {
+	c.mu.Lock()
+	c.suppressReturnEdge = suppress
 	c.mu.Unlock()
 }
 
@@ -372,7 +380,7 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 	vLeft, vTop, vRight, vBottom, vHeight := c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight
 	btn := c.activeButton
 	retEdge := c.returnEdge
-	allowRet := retEdge != 0 && now.After(c.returnBlockedUntil)
+	allowRet := retEdge != 0 && !c.suppressReturnEdge && now.After(c.returnBlockedUntil)
 	cb := c.onReturnEdge
 
 	nx := c.curX + int32(dx)
