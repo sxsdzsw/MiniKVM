@@ -40,13 +40,18 @@ func ResolveDropDirAt(x, y float64) (string, bool) {
 }
 
 func resolveFinderWindowDirAt(x, y float64) (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	// 放宽至 10s：正常查询约 80ms，首次触发 macOS「允许控制访达」系统弹窗时留足用户点击时间（已异步执行不卡鼠标）。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// 注意：AppleScript 中必须按索引访问 Finder window i，直接 repeat with w in every Finder window
+	// 会返回引用导致 target of w 转 alias 失败。
 	const script = `tell application "Finder"
 set out to ""
-repeat with w in every Finder window
+set n to count of Finder windows
+repeat with i from 1 to n
 	try
+		set w to Finder window i
 		set b to bounds of w
 		set p to POSIX path of ((target of w) as alias)
 		set out to out & (item 1 of b) & "," & (item 2 of b) & "," & (item 3 of b) & "," & (item 4 of b) & "|" & p & linefeed
