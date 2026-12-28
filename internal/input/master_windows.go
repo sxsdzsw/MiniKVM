@@ -368,8 +368,21 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 			procPostMessageWHook.Call(hwnd, wmAppShowCursor, 0, 0)
 		}
 		h.remoteActive.Store(false)
-		// 切回本机后也清理一次残留修饰键（例如使用 Ctrl+Alt+Shift+1 逃生舱切回）。
+		// 切回本机后清理残留修饰键；若在远端已松开物理左键但 Windows 内核仍残留 VK_LBUTTON（因 WM_LBUTTONUP 被钩子吞掉），
+		// 主动补发带标记 LEFTUP 清零内核左键态，防止短暂无法滑边切回远端。
 		releaseLocalWindowsModifiers()
+		if !h.physicalLeftDown.Load() {
+			if st, _, _ := procGetAsyncKeyState.Call(0x01); (st & 0x8000) != 0 {
+				in := winMouseInput{
+					Type: inputMouse,
+					Mi: mouseInput{
+						DwFlags:     mouseEventfLeftUp,
+						DwExtraInfo: miniKVMInjectedTag,
+					},
+				}
+				procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+			}
+		}
 	}
 }
 
@@ -826,9 +839,9 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 		}
 	}
 
-	// 按住鼠标左键拖动撞边时，绝不直接切屏（防止把软件窗口拖丢），改为触发跨屏拖拽探测。
-	lBtnState, _, _ := procGetAsyncKeyState.Call(0x01) // VK_LBUTTON
-	if h.physicalLeftDown.Load() || (lBtnState&0x8000) != 0 {
+	// 按住物理鼠标左键拖动撞边时，绝不直接切屏（防止把软件窗口拖丢），改为触发跨屏拖拽探测。
+	// 只信任精准追踪的 physicalLeftDown，避免远端松手被钩子吞掉导致 GetAsyncKeyState(VK_LBUTTON) 脏值误拦空手切屏。
+	if h.physicalLeftDown.Load() {
 		h.cancelEdgeTimerLocked()
 		if h.cb.OnDragEdgeHit != nil && now.After(h.dragProbeUntil) {
 			h.dragProbeUntil = now.Add(400 * time.Millisecond)

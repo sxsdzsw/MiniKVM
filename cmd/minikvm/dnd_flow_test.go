@@ -119,12 +119,21 @@ func TestDragDropModeDefaultAndSwitching(t *testing.T) {
 	}
 }
 
+type progressUpdate struct {
+	title string
+	sub   string
+	pct   int
+	state int
+}
+
 type mockDnDBackend struct {
 	mu           sync.Mutex
 	shownLabels  []string
 	movedCount   int
 	hideCount    int
 	dropPastePts [][2]float64
+	progressLog  []progressUpdate
+	progressHide int
 	beginFn      func(x, y float64, payload dnd.Payload, onEnd func(bool, string)) error
 }
 
@@ -160,6 +169,16 @@ func (m *mockDnDBackend) HideGhost() {
 func (m *mockDnDBackend) PerformDropPasteAt(x, y float64) {
 	m.mu.Lock()
 	m.dropPastePts = append(m.dropPastePts, [2]float64{x, y})
+	m.mu.Unlock()
+}
+func (m *mockDnDBackend) ShowProgress(title, sub string, pct int, state int) {
+	m.mu.Lock()
+	m.progressLog = append(m.progressLog, progressUpdate{title: title, sub: sub, pct: pct, state: state})
+	m.mu.Unlock()
+}
+func (m *mockDnDBackend) HideProgress() {
+	m.mu.Lock()
+	m.progressHide++
 	m.mu.Unlock()
 }
 
@@ -519,7 +538,7 @@ func TestMaterializeEarlyReleaseIntoDropDirAutoDelivers(t *testing.T) {
 			ctx, mockBe, ev, 100, 100, false,
 			func() bool { return leftDown.Load() },
 			func() (float64, float64) { return 520, 380 },
-			func(context.Context, proto.DragEnterEvent) (dnd.Payload, bool, error) {
+			func(context.Context, proto.DragEnterEvent, func(int64)) (dnd.Payload, bool, error) {
 				time.Sleep(160 * time.Millisecond)
 				return dnd.Payload{Kind: proto.ClipKindFiles, Files: []string{srcFolder}}, false, nil
 			},
@@ -563,5 +582,12 @@ func TestMaterializeEarlyReleaseIntoDropDirAutoDelivers(t *testing.T) {
 	defer mockBe.mu.Unlock()
 	if len(mockBe.dropPastePts) != 0 {
 		t.Fatalf("auto-dir delivery must NOT blind-click paste, got %v", mockBe.dropPastePts)
+	}
+	if len(mockBe.progressLog) == 0 {
+		t.Fatal("expected ShowProgress to be called during background transfer")
+	}
+	last := mockBe.progressLog[len(mockBe.progressLog)-1]
+	if last.pct != 100 || last.state != 1 {
+		t.Fatalf("expected final progress 100%% state=1(done), got %+v", last)
 	}
 }

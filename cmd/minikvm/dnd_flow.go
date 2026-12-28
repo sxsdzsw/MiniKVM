@@ -136,6 +136,14 @@ func shortDragLabel(ev proto.DragEnterEvent) string {
 }
 
 func (a *miniKVMApp) materializeDragPayload(ctx context.Context, ev proto.DragEnterEvent) (payload dnd.Payload, fallbackOnly bool, err error) {
+	return a.materializeDragPayloadWithProgress(ctx, ev, nil)
+}
+
+func (a *miniKVMApp) materializeDragPayloadWithProgress(
+	ctx context.Context,
+	ev proto.DragEnterEvent,
+	onProgress func(deltaBytes int64),
+) (payload dnd.Payload, fallbackOnly bool, err error) {
 	_, maxDirectMB, downloadDir, _, _ := a.dragSettings()
 
 	switch ev.Kind {
@@ -146,6 +154,9 @@ func (a *miniKVMApp) materializeDragPayload(ctx context.Context, ev proto.DragEn
 			if err != nil {
 				return dnd.Payload{}, false, fmt.Errorf("解压拖放数据失败: %w", err)
 			}
+		}
+		if onProgress != nil && len(data) > 0 {
+			onProgress(int64(len(data)))
 		}
 		return dnd.Payload{Kind: ev.Kind, Data: data}, false, nil
 
@@ -165,7 +176,7 @@ func (a *miniKVMApp) materializeDragPayload(ctx context.Context, ev proto.DragEn
 
 		paths := make([]string, 0, len(ev.Files))
 		for _, meta := range ev.Files {
-			p, derr := netchan.DownloadFile(dlCtx, meta, stageDir)
+			p, derr := netchan.DownloadFileWithProgress(dlCtx, meta, stageDir, onProgress)
 			if derr != nil {
 				return dnd.Payload{}, false, fmt.Errorf("拉取 %s 失败: %w", meta.Name, derr)
 			}
@@ -302,7 +313,63 @@ func formatLoadingLabel(ev proto.DragEnterEvent) string {
 	return "⏳ 正在接收 " + label + "..."
 }
 
+var globalProgressGen atomic.Uint64
+
+func showProgressAutoHide(dndBe dnd.Backend, gen uint64, title, sub string, pct int, state int, hideAfter time.Duration) {
+	if dndBe == nil {
+		return
+	}
+	dndBe.ShowProgress(title, sub, pct, state)
+	if hideAfter > 0 {
+		time.AfterFunc(hideAfter, func() {
+			if globalProgressGen.Load() == gen {
+				dndBe.HideProgress()
+			}
+		})
+	}
+}
+
+func progressCardTitle(ev proto.DragEnterEvent) string {
+	label := shortDragLabel(ev)
+	if ev.Kind == proto.ClipKindFiles && len(ev.Files) == 1 && ev.Files[0].IsDir {
+		return "📁 " + label
+	}
+	return "📄 " + label
+}
+
+func formatProgressSubtitle(doneBytes, totalBytes int64, elapsed time.Duration, destDir string) string {
+	doneMB := float64(doneBytes) / (1024 * 1024)
+	totalMB := float64(totalBytes) / (1024 * 1024)
+	if totalMB > 0 && doneMB > totalMB {
+		doneMB = totalMB
+	}
+	var speedStr string
+	if sec := elapsed.Seconds(); sec >= 0.25 && doneBytes > 0 {
+		speedMB := doneMB / sec
+		if speedMB >= 10 {
+			speedStr = fmt.Sprintf(" · %.0f MB/s", speedMB)
+		} else if speedMB >= 0.1 {
+			speedStr = fmt.Sprintf(" · %.1f MB/s", speedMB)
+		}
+	}
+	var base string
+	if totalBytes >= 1024*1024 {
+		base = fmt.Sprintf("%.1f / %.1f MB%s", doneMB, totalMB, speedStr)
+	} else if totalBytes > 0 {
+		base = fmt.Sprintf("%.0f / %.0f KB", float64(doneBytes)/1024, float64(totalBytes)/1024)
+	} else {
+		base = fmt.Sprintf("%.1f MB%s", doneMB, speedStr)
+	}
+	if destDir != "" {
+		base += " → " + filepath.Base(destDir)
+	}
+	return base
+}
+
 func deliverDeferredDrop(
+	dndBe dnd.Backend,
+	progGen uint64,
+	showCard bool,
 	ev proto.DragEnterEvent,
 	payload dnd.Payload,
 	destDir string,
@@ -311,29 +378,38 @@ func deliverDeferredDrop(
 	sendEnd func(proto.DragEndEvent),
 	logf func(string, ...any),
 ) {
+	cardTitle := progressCardTitle(ev)
 	if payload.Kind == proto.ClipKindFiles && destDir != "" {
 		placed, err := moveOrCopyIntoDir(payload.Files, destDir)
 		if err == nil && len(placed) > 0 {
 			_ = writeClip(dnd.Payload{Kind: proto.ClipKindFiles, Files: placed})
-			logf("跨屏传输完成，已自动放入「%s」 ✓ (%s)", filepath.Base(destDir), describeDragEvent(ev))
-			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "auto_dir:" + filepath.Base(destDir)})
+			destName := filepath.Base(destDir)
+			logf("跨屏传输完成，已自动放入「%s」 ✓ (%s)", destName, describeDragEvent(ev))
+			showProgressAutoHide(dndBe, progGen, cardTitle, "已自动放入「"+destName+"」", 100, 1, 2600*time.Millisecond)
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "auto_dir:" + destName})
 			return
 		}
 		logf("自动放入目录「%s」失败 (%v)，已改为剪贴板兜底", destDir, err)
 	}
 	if werr := writeClip(payload); werr != nil {
 		logf("写入剪贴板兜底失败: %v", werr)
+		if showCard {
+			showProgressAutoHide(dndBe, progGen, cardTitle, "写入失败："+werr.Error(), 100, -1, 3500*time.Millisecond)
+		}
 		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: werr.Error()})
 		return
 	}
 	logf("拖放内容已就绪（%s），已写入本机剪贴板，按粘贴即可使用 (%s)", reason, describeDragEvent(ev))
+	if showCard {
+		showProgressAutoHide(dndBe, progGen, cardTitle, "已写入剪贴板，按粘贴即可使用", 100, 1, 2600*time.Millisecond)
+	}
 	sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
 }
 
-// materializeWithTracking 负责在下载载荷期间展示跟手进度浮标并追踪用户是否提前松手：
-// 1) 若下载完成时用户仍按着左键，返回 handled=false 让上层继续原生拖拽或松手自动粘贴；
-// 2) 若下载期间用户已提前松手（如拖几百 MB 文件夹到桌面/Finder 文件夹后立刻松手），
-//    立刻识别松手坐标下的桌面/文件夹目录并释放回边锁，待后台传完直接静默放入目标文件夹。
+// materializeWithTracking 负责在下载载荷期间展示跟手进度气泡、角落实时进度条卡片，并处理提前松手自动落盘：
+// 1) 下载完成时用户仍按住左键 -> 返回 handled=false 继续原生拖拽或跟手粘贴；
+// 2) 下载未完用户提前松手 -> 0ms 立即释放回边锁（鼠标马上可滑回原电脑），后台实时刷新角落进度条，
+//    传完后自动放入松手处桌面/文件夹并亮绿勾提示。
 func materializeWithTracking(
 	ctx context.Context,
 	dndBe dnd.Backend,
@@ -342,7 +418,7 @@ func materializeWithTracking(
 	showImmediately bool,
 	isLeftDown func() bool,
 	getCursorPos func() (float64, float64),
-	materialize func(context.Context, proto.DragEnterEvent) (dnd.Payload, bool, error),
+	materialize func(context.Context, proto.DragEnterEvent, func(int64)) (dnd.Payload, bool, error),
 	resolveDropDir func(x, y float64) (string, bool),
 	onEarlyRelease func(),
 	writeClip func(dnd.Payload) error,
@@ -351,15 +427,22 @@ func materializeWithTracking(
 ) (payload dnd.Payload, fallbackOnly bool, lastX, lastY float64, handled bool, err error) {
 	lastX, lastY = startX, startY
 	loadingLabel := formatLoadingLabel(ev)
+	cardTitle := progressCardTitle(ev)
+	progGen := globalProgressGen.Add(1)
+
 	ghostShown := false
+	cardShown := false
 	if showImmediately && dndBe != nil {
 		dndBe.ShowGhost(lastX, lastY, loadingLabel)
 		ghostShown = true
 	}
 
+	var bytesDone atomic.Int64
 	doneCh := make(chan ghostMaterializeResult, 1)
 	go func() {
-		p, fb, merr := materialize(ctx, ev)
+		p, fb, merr := materialize(ctx, ev, func(delta int64) {
+			bytesDone.Add(delta)
+		})
 		doneCh <- ghostMaterializeResult{payload: p, fallbackOnly: fb, err: merr}
 	}()
 
@@ -367,11 +450,43 @@ func materializeWithTracking(
 	defer ticker.Stop()
 
 	startedAt := time.Now()
+	lastCardAt := time.Time{}
+
+	updateProgressCard := func(destDir string, force bool) {
+		if dndBe == nil {
+			return
+		}
+		now := time.Now()
+		if !force && !cardShown && now.Sub(startedAt) < 250*time.Millisecond && ev.TotalSize < 5*1024*1024 {
+			return
+		}
+		if !force && now.Sub(lastCardAt) < 100*time.Millisecond {
+			return
+		}
+		lastCardAt = now
+		cardShown = true
+		done := bytesDone.Load()
+		pct := 0
+		if ev.TotalSize > 0 {
+			pct = int(done * 100 / ev.TotalSize)
+			if pct > 99 {
+				pct = 99
+			}
+			if pct < 1 && done > 0 {
+				pct = 1
+			}
+		}
+		dndBe.ShowProgress(cardTitle, formatProgressSubtitle(done, ev.TotalSize, now.Sub(startedAt), destDir), pct, 0)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			if ghostShown && dndBe != nil {
 				dndBe.HideGhost()
+			}
+			if cardShown && dndBe != nil && globalProgressGen.Load() == progGen {
+				dndBe.HideProgress()
 			}
 			return dnd.Payload{}, false, lastX, lastY, true, ctx.Err()
 
@@ -383,7 +498,13 @@ func materializeWithTracking(
 				if ghostShown && dndBe != nil {
 					dndBe.HideGhost()
 				}
+				if cardShown {
+					showProgressAutoHide(dndBe, progGen, cardTitle, "传输失败："+res.err.Error(), 100, -1, 3500*time.Millisecond)
+				}
 				return dnd.Payload{}, false, lastX, lastY, false, res.err
+			}
+			if cardShown && dndBe != nil && globalProgressGen.Load() == progGen {
+				dndBe.HideProgress()
 			}
 			if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
 				lastX, lastY = cx, cy
@@ -397,31 +518,61 @@ func materializeWithTracking(
 			if !isLeftDown() {
 				if ghostShown && dndBe != nil {
 					dndBe.HideGhost()
+					ghostShown = false
 				}
-				// 松手瞬间立刻锁定桌面/文件夹目录并释放回边，用户无需原地等待大文件传完即可滑回原电脑继续工作。
-				var destDir string
-				if ev.Kind == proto.ClipKindFiles && resolveDropDir != nil {
-					if d, ok := resolveDropDir(lastX, lastY); ok {
-						destDir = d
-						logf("已锁定落点文件夹「%s」，后台传完后将自动放入（可先切回继续其他操作）", filepath.Base(destDir))
-					}
-				}
+				// 先 0ms 立即释放回边锁，让鼠标立刻可以自由切回原电脑，绝不因目录查询卡手！
+				dropX, dropY := lastX, lastY
 				if onEarlyRelease != nil {
 					onEarlyRelease()
 				}
-				select {
-				case <-ctx.Done():
-					return dnd.Payload{}, false, lastX, lastY, true, ctx.Err()
-				case res := <-doneCh:
-					if res.err != nil {
-						logf("拉取跨屏拖放内容失败: %v", res.err)
-						sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: res.err.Error()})
-						return dnd.Payload{}, false, lastX, lastY, true, res.err
+				var destMu sync.Mutex
+				var destDir string
+				destReady := make(chan struct{})
+				go func() {
+					defer close(destReady)
+					if ev.Kind == proto.ClipKindFiles && resolveDropDir != nil {
+						if d, ok := resolveDropDir(dropX, dropY); ok {
+							destMu.Lock()
+							destDir = d
+							destMu.Unlock()
+							logf("已锁定落点文件夹「%s」，后台传完后将自动放入（可先切回继续其他操作）", filepath.Base(d))
+						}
 					}
-					deliverDeferredDrop(ev, res.payload, destDir, "已提前松开鼠标", writeClip, sendEnd, logf)
-					return dnd.Payload{}, false, lastX, lastY, true, nil
+				}()
+
+				// 后台传输期间持续每 100ms 刷新角落进度条卡片，直到传输完毕自动落盘变绿勾。
+				updateProgressCard("", true)
+				progTicker := time.NewTicker(100 * time.Millisecond)
+				defer progTicker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						if dndBe != nil && globalProgressGen.Load() == progGen {
+							dndBe.HideProgress()
+						}
+						return dnd.Payload{}, false, lastX, lastY, true, ctx.Err()
+					case <-progTicker.C:
+						destMu.Lock()
+						curDest := destDir
+						destMu.Unlock()
+						updateProgressCard(curDest, true)
+					case res := <-doneCh:
+						<-destReady
+						destMu.Lock()
+						finalDest := destDir
+						destMu.Unlock()
+						if res.err != nil {
+							logf("拉取跨屏拖放内容失败: %v", res.err)
+							showProgressAutoHide(dndBe, progGen, cardTitle, "传输失败："+res.err.Error(), 100, -1, 3500*time.Millisecond)
+							sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: res.err.Error()})
+							return dnd.Payload{}, false, lastX, lastY, true, res.err
+						}
+						deliverDeferredDrop(dndBe, progGen, true, ev, res.payload, finalDest, "已提前松开鼠标", writeClip, sendEnd, logf)
+						return dnd.Payload{}, false, lastX, lastY, true, nil
+					}
 				}
 			}
+			updateProgressCard("", false)
 			if !ghostShown && dndBe != nil && time.Since(startedAt) >= loadingGhostDelay {
 				dndBe.ShowGhost(lastX, lastY, loadingLabel)
 				ghostShown = true
@@ -535,12 +686,53 @@ func runNativeTargetWithAutoFallback(
 	nativeRunning.Store(true)
 	startedAt := time.Now()
 
+	// 原生拖拽期间同步显示完全鼠标穿透的跟手文件名气泡（解决 Windows DoDragDrop 无文件图标提示的问题），
+	// 结束后或接力切换时自动关闭。
+	stopGhostCh := make(chan struct{})
+	var stopGhostOnce sync.Once
+	stopNativeGhost := func(hide bool) {
+		stopGhostOnce.Do(func() {
+			close(stopGhostCh)
+			if hide && dndBe != nil {
+				dndBe.HideGhost()
+			}
+		})
+	}
+	if dndBe != nil {
+		gx, gy := startX, startY
+		if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
+			gx, gy = cx, cy
+		}
+		dndBe.ShowGhost(gx, gy, "📄 "+shortDragLabel(ev)+" · 拖到目标松手")
+		go func() {
+			t := time.NewTicker(ghostTrackInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					dndBe.HideGhost()
+					return
+				case <-stopGhostCh:
+					return
+				case <-t.C:
+					if !nativeRunning.Load() {
+						return
+					}
+					if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
+						dndBe.MoveGhost(cx, cy)
+					}
+				}
+			}
+		}()
+	}
+
 	handoffOrClip := func(reason string) {
 		nativeRunning.Store(false)
 		if onNativeAbort != nil {
 			onNativeAbort()
 		}
 		if isLeftDown() {
+			stopNativeGhost(false) // 即将由 runGhostPasteWithPayload 切换文案继续跟手显示
 			logf("原生拖拽未接管 [%s]，已自动切换跟手气泡接力，继续移至目标位置松手即可自动粘贴 (%s)", reason, describeDragEvent(ev))
 			runGhostPasteWithPayload(
 				ctx, dndBe, ev, payload, startX, startY,
@@ -549,6 +741,7 @@ func runNativeTargetWithAutoFallback(
 			finish()
 			return
 		}
+		stopNativeGhost(true)
 		_ = writeClip(payload)
 		logf("跨屏拖放已结束 [%s]（内容已放入剪贴板可直接粘贴）", reason)
 		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback:" + reason})
@@ -559,6 +752,7 @@ func runNativeTargetWithAutoFallback(
 	err := dndBe.BeginTargetDrag(startX, startY, payload, func(completed bool, detail string) {
 		nativeRunning.Store(false)
 		if completed {
+			stopNativeGhost(true)
 			logf("跨屏拖放投放完成 ✓ (%s | %s)", describeDragEvent(ev), detail)
 			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: detail})
 			finish()
@@ -568,6 +762,7 @@ func runNativeTargetWithAutoFallback(
 			handoffOrClip(detail)
 			return
 		}
+		stopNativeGhost(true)
 		// 若未投放到有效窗口（如已提前松手或按 Esc 取消），同步放进本机剪贴板兜底防止白传。
 		_ = writeClip(payload)
 		logf("跨屏拖放已结束 [%s]（如未落入目标窗口，内容已放入剪贴板可直接粘贴）", detail)
@@ -834,7 +1029,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 	if mode == "ghost_paste" && dndBe != nil {
 		payload, _, lx, ly, handled, err := materializeWithTracking(
 			ctx, dndBe, ev, entryX, entryY, true,
-			isLeftDown, getCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+			isLeftDown, getCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
 			nil, writeClip, sendEnd, a.addLog,
 		)
 		if handled {
@@ -851,7 +1046,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 
 	payload, fallbackOnly, lx, ly, handled, err := materializeWithTracking(
 		ctx, dndBe, ev, entryX, entryY, false,
-		isLeftDown, getCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+		isLeftDown, getCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
 		nil, writeClip, sendEnd, a.addLog,
 	)
 	if handled {
@@ -869,7 +1064,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 		if ev.Kind == proto.ClipKindFiles {
 			destDir, _ = dnd.ResolveDropDirAt(entryX, entryY)
 		}
-		deliverDeferredDrop(ev, payload, destDir, "超过直拖大小上限", writeClip, sendEnd, a.addLog)
+		deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, destDir, "超过直拖大小上限", writeClip, sendEnd, a.addLog)
 		return
 	}
 
@@ -881,7 +1076,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 			if ev.Kind == proto.ClipKindFiles {
 				destDir, _ = dnd.ResolveDropDirAt(entryX, entryY)
 			}
-			deliverDeferredDrop(ev, payload, destDir, "已提前松手", writeClip, sendEnd, a.addLog)
+			deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, destDir, "已提前松手", writeClip, sendEnd, a.addLog)
 			return
 		}
 		if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
@@ -983,7 +1178,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 		defer injector.SetSuppressReturnEdge(false)
 		payload, _, lx, ly, handled, err := materializeWithTracking(
 			ctx, dndBe, ev, startX, startY, true,
-			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
 			onEarlyRelease, writeClip, sendEnd, a.addLog,
 		)
 		if handled {
@@ -1000,7 +1195,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 
 	payload, fallbackOnly, lx, ly, handled, err := materializeWithTracking(
 		ctx, dndBe, ev, startX, startY, false,
-		isLeftDown, injector.CurrentCursorPos, a.materializeDragPayload, dnd.ResolveDropDirAt,
+		isLeftDown, injector.CurrentCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
 		onEarlyRelease, writeClip, sendEnd, a.addLog,
 	)
 	if handled {
@@ -1024,7 +1219,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 		if ev.Kind == proto.ClipKindFiles {
 			destDir, _ = dnd.ResolveDropDirAt(lx, ly)
 		}
-		deliverDeferredDrop(ev, payload, destDir, reason, writeClip, sendEnd, a.addLog)
+		deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, destDir, reason, writeClip, sendEnd, a.addLog)
 		return
 	}
 

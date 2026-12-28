@@ -166,6 +166,13 @@ static MKDragInitiatorView *gInitiatorView = nil;
 static NSPanel *gGhostPanel = nil;
 static NSView *gGhostBgView = nil;
 static NSTextField *gGhostText = nil;
+static NSPanel *gProgressPanel = nil;
+static NSView *gProgressBgView = nil;
+static NSTextField *gProgressTitle = nil;
+static NSTextField *gProgressPct = nil;
+static NSView *gProgressTrack = nil;
+static NSView *gProgressFill = nil;
+static NSTextField *gProgressSub = nil;
 
 static NSImage *mk_render_text_badge(NSString *text) {
     NSString *preview = text ?: @"Text";
@@ -724,6 +731,140 @@ int mk_dnd_window_role_at(double cgX, double cgY) {
     }
 }
 
+static void mk_ensure_progress_on_main(void) {
+    if (gProgressPanel != nil) {
+        return;
+    }
+    const CGFloat w = 324.0;
+    const CGFloat h = 76.0;
+    NSWindowStyleMask style = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel;
+    gProgressPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
+                                                styleMask:style
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    [gProgressPanel setLevel:NSPopUpMenuWindowLevel];
+    [gProgressPanel setOpaque:NO];
+    [gProgressPanel setHasShadow:YES];
+    [gProgressPanel setHidesOnDeactivate:NO];
+    [gProgressPanel setFloatingPanel:YES];
+    [gProgressPanel setIgnoresMouseEvents:YES];
+    [gProgressPanel setBackgroundColor:[NSColor clearColor]];
+    [gProgressPanel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                           NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                           NSWindowCollectionBehaviorTransient)];
+
+    gProgressBgView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    [gProgressBgView setWantsLayer:YES];
+    gProgressBgView.layer.backgroundColor = [[NSColor colorWithWhite:0.11 alpha:0.93] CGColor];
+    gProgressBgView.layer.cornerRadius = 12.0;
+    gProgressBgView.layer.borderWidth = 1.0;
+    gProgressBgView.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.18] CGColor];
+
+    gProgressTitle = [[NSTextField alloc] initWithFrame:NSMakeRect(14, 48, w - 76, 18)];
+    [gProgressTitle setEditable:NO];
+    [gProgressTitle setSelectable:NO];
+    [gProgressTitle setBordered:NO];
+    [gProgressTitle setDrawsBackground:NO];
+    [gProgressTitle setTextColor:[NSColor whiteColor]];
+    [gProgressTitle setFont:[NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold]];
+    [[gProgressTitle cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+    [gProgressBgView addSubview:gProgressTitle];
+
+    gProgressPct = [[NSTextField alloc] initWithFrame:NSMakeRect(w - 60, 48, 46, 18)];
+    [gProgressPct setEditable:NO];
+    [gProgressPct setSelectable:NO];
+    [gProgressPct setBordered:NO];
+    [gProgressPct setDrawsBackground:NO];
+    [gProgressPct setAlignment:NSTextAlignmentRight];
+    [gProgressPct setTextColor:[NSColor colorWithWhite:0.92 alpha:1.0]];
+    [gProgressPct setFont:[NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightSemibold]];
+    [gProgressBgView addSubview:gProgressPct];
+
+    gProgressTrack = [[NSView alloc] initWithFrame:NSMakeRect(14, 34, w - 28, 7)];
+    [gProgressTrack setWantsLayer:YES];
+    gProgressTrack.layer.backgroundColor = [[NSColor colorWithWhite:1.0 alpha:0.16] CGColor];
+    gProgressTrack.layer.cornerRadius = 3.5;
+    [gProgressBgView addSubview:gProgressTrack];
+
+    gProgressFill = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 0, 7)];
+    [gProgressFill setWantsLayer:YES];
+    gProgressFill.layer.backgroundColor = [[NSColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0] CGColor];
+    gProgressFill.layer.cornerRadius = 3.5;
+    [gProgressTrack addSubview:gProgressFill];
+
+    gProgressSub = [[NSTextField alloc] initWithFrame:NSMakeRect(14, 10, w - 28, 16)];
+    [gProgressSub setEditable:NO];
+    [gProgressSub setSelectable:NO];
+    [gProgressSub setBordered:NO];
+    [gProgressSub setDrawsBackground:NO];
+    [gProgressSub setTextColor:[NSColor colorWithWhite:0.75 alpha:1.0]];
+    [gProgressSub setFont:[NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular]];
+    [[gProgressSub cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+    [gProgressBgView addSubview:gProgressSub];
+
+    [gProgressPanel setContentView:gProgressBgView];
+}
+
+void mk_dnd_progress_show(const char *titleUTF8, const char *subUTF8, int percent, int state) {
+    NSString *titleCopy = nil;
+    NSString *subCopy = nil;
+    if (titleUTF8 != NULL) {
+        NSString *s = [NSString stringWithUTF8String:titleUTF8];
+        if (s != nil) titleCopy = [s retain];
+    }
+    if (subUTF8 != NULL) {
+        NSString *s = [NSString stringWithUTF8String:subUTF8];
+        if (s != nil) subCopy = [s retain];
+    }
+    int pct = percent;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        mk_ensure_progress_on_main();
+        const CGFloat w = 324.0;
+        const CGFloat h = 76.0;
+        NSScreen *scr = [NSScreen mainScreen];
+        NSRect vis = scr ? [scr visibleFrame] : NSMakeRect(0, 0, 1440, 900);
+        NSRect frame = NSMakeRect(NSMaxX(vis) - w - 16.0, NSMaxY(vis) - h - 16.0, w, h);
+
+        [gProgressTitle setStringValue:(titleCopy ?: @"")];
+        [gProgressSub setStringValue:(subCopy ?: @"")];
+
+        NSColor *barColor = [NSColor colorWithRed:0.04 green:0.52 blue:1.0 alpha:1.0];
+        if (state > 0) {
+            barColor = [NSColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+            [gProgressPct setStringValue:@"✓"];
+            [gProgressPct setTextColor:barColor];
+        } else if (state < 0) {
+            barColor = [NSColor colorWithRed:1.0 green:0.27 blue:0.23 alpha:1.0];
+            [gProgressPct setStringValue:@"✕"];
+            [gProgressPct setTextColor:barColor];
+        } else {
+            [gProgressPct setStringValue:[NSString stringWithFormat:@"%d%%", pct]];
+            [gProgressPct setTextColor:[NSColor colorWithWhite:0.92 alpha:1.0]];
+        }
+        gProgressFill.layer.backgroundColor = [barColor CGColor];
+        CGFloat trackW = w - 28.0;
+        CGFloat fillW = trackW * ((CGFloat)pct / 100.0);
+        if (pct > 0 && fillW < 7.0) fillW = 7.0;
+        [gProgressFill setFrame:NSMakeRect(0, 0, fillW, 7.0)];
+
+        [gProgressPanel setFrame:frame display:YES];
+        [gProgressPanel orderFrontRegardless];
+        if (titleCopy != nil) [titleCopy release];
+        if (subCopy != nil) [subCopy release];
+    });
+}
+
+void mk_dnd_progress_hide(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gProgressPanel != nil) {
+            [gProgressPanel orderOut:nil];
+        }
+    });
+}
+
 void mk_dnd_shutdown(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gCatcherPanel != nil) {
@@ -734,6 +875,9 @@ void mk_dnd_shutdown(void) {
         }
         if (gGhostPanel != nil) {
             [gGhostPanel orderOut:nil];
+        }
+        if (gProgressPanel != nil) {
+            [gProgressPanel orderOut:nil];
         }
     });
 }

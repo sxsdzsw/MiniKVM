@@ -299,6 +299,36 @@ var lanHTTPClient = &http.Client{
 
 // DownloadFile pulls a lazy-transferred file or tar-streamed directory from the peer's HTTP service into destDir.
 func DownloadFile(ctx context.Context, meta proto.FileMeta, destDir string) (string, error) {
+	return DownloadFileWithProgress(ctx, meta, destDir, nil)
+}
+
+type progressReader struct {
+	r          io.Reader
+	pending    int64
+	lastReport time.Time
+	onDelta    func(int64)
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.pending += int64(n)
+		now := time.Now()
+		if pr.pending >= 128*1024 || now.Sub(pr.lastReport) >= 80*time.Millisecond {
+			pr.onDelta(pr.pending)
+			pr.pending = 0
+			pr.lastReport = now
+		}
+	}
+	if err != nil && pr.pending > 0 {
+		pr.onDelta(pr.pending)
+		pr.pending = 0
+	}
+	return n, err
+}
+
+// DownloadFileWithProgress pulls a file or tar-streamed directory while reporting incremental byte progress.
+func DownloadFileWithProgress(ctx context.Context, meta proto.FileMeta, destDir string, onProgress func(deltaBytes int64)) (string, error) {
 	if destDir == "" {
 		destDir = filepath.Join(os.TempDir(), "minikvm-files")
 	}
@@ -321,10 +351,15 @@ func DownloadFile(ctx context.Context, meta proto.FileMeta, destDir string) (str
 		return "", fmt.Errorf("download %s (%s) failed: status %d", meta.Name, meta.DownloadURL, resp.StatusCode)
 	}
 
+	var body io.Reader = resp.Body
+	if onProgress != nil {
+		body = &progressReader{r: resp.Body, lastReport: time.Now(), onDelta: onProgress}
+	}
+
 	safeName := sanitizeFileName(meta.Name)
 	if meta.IsDir {
 		targetDir := filepath.Join(destDir, safeName)
-		if err := extractTarToDir(ctx, resp.Body, targetDir); err != nil {
+		if err := extractTarToDir(ctx, body, targetDir); err != nil {
 			_ = os.RemoveAll(targetDir)
 			return "", err
 		}
@@ -336,7 +371,7 @@ func DownloadFile(ctx context.Context, meta proto.FileMeta, destDir string) (str
 	if err != nil {
 		return "", err
 	}
-	_, copyErr := io.Copy(out, resp.Body)
+	_, copyErr := io.Copy(out, body)
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(outPath)

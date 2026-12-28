@@ -17,6 +17,8 @@ extern void mk_dnd_ghost_show(double cgX, double cgY, const char *labelUTF8);
 extern void mk_dnd_ghost_move(double cgX, double cgY);
 extern void mk_dnd_ghost_hide(void);
 extern void mk_dnd_drop_paste_at(double cgX, double cgY);
+extern void mk_dnd_progress_show(const char *titleUTF8, const char *subUTF8, int percent, int state);
+extern void mk_dnd_progress_hide(void);
 extern void mk_dnd_shutdown(void);
 */
 import "C"
@@ -189,6 +191,18 @@ func (b *darwinBackend) HideGhost() {
 
 func (b *darwinBackend) PerformDropPasteAt(x, y float64) {
 	C.mk_dnd_drop_paste_at(C.double(x), C.double(y))
+}
+
+func (b *darwinBackend) ShowProgress(title, subtitle string, percent int, state int) {
+	cTitle := C.CString(title)
+	cSub := C.CString(subtitle)
+	defer C.free(unsafe.Pointer(cTitle))
+	defer C.free(unsafe.Pointer(cSub))
+	C.mk_dnd_progress_show(cTitle, cSub, C.int(percent), C.int(state))
+}
+
+func (b *darwinBackend) HideProgress() {
+	C.mk_dnd_progress_hide()
 }
 
 //export goDarwinDnDCaptured

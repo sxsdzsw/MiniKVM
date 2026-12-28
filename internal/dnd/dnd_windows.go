@@ -78,13 +78,18 @@ const (
 
 	miniKVMInjectedTagDnd uintptr = 0x4D4B564D
 
-	ghostHeightDnd   int32 = 34
-	ghostMinWidthDnd int32 = 156
-	ghostMaxWidthDnd int32 = 340
+	ghostHeightDnd    int32 = 34
+	ghostMinWidthDnd  int32 = 156
+	ghostMaxWidthDnd  int32 = 340
+	progressWidthDnd  int32 = 336
+	progressHeightDnd int32 = 76
+	spiGetWorkAreaDnd       = 0x0030
 
 	transparentBkDnd = 1
 	psSolidDnd       = 0
 	fwMediumDnd      = 500
+	fwSemiBoldDnd    = 600
+	dtRightDnd       = 0x00000002
 	dtVCenterDnd     = 0x00000004
 	dtSingleLineDnd  = 0x00000020
 	dtEndEllipsisDnd = 0x00008000
@@ -131,8 +136,9 @@ var (
 	procBeginPaintDnd          = user32Dnd.NewProc("BeginPaint")
 	procEndPaintDnd            = user32Dnd.NewProc("EndPaint")
 	procDrawTextWDnd           = user32Dnd.NewProc("DrawTextW")
-	procGetSystemMetricsDnd    = user32Dnd.NewProc("GetSystemMetrics")
-	procSetLayeredWinAttrDnd   = user32Dnd.NewProc("SetLayeredWindowAttributes")
+	procGetSystemMetricsDnd         = user32Dnd.NewProc("GetSystemMetrics")
+	procSystemParametersInfoWDnd    = user32Dnd.NewProc("SystemParametersInfoW")
+	procSetLayeredWinAttrDnd        = user32Dnd.NewProc("SetLayeredWindowAttributes")
 	procSetCursorPosDnd        = user32Dnd.NewProc("SetCursorPos")
 	procSendInputDnd           = user32Dnd.NewProc("SendInput")
 	procRegisterClipFormatWDnd = user32Dnd.NewProc("RegisterClipboardFormatW")
@@ -897,6 +903,11 @@ type windowsBackend struct {
 	ghostHwnd     uintptr
 	ghostText     string
 	ghostW        int32
+	progressHwnd  uintptr
+	progressTitle string
+	progressSub   string
+	progressPct   int
+	progressState int
 	jobs          chan func()
 	stopCh        chan struct{}
 
@@ -1015,6 +1026,7 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 	catcherClass, _ := syscall.UTF16PtrFromString("MiniKVMDndCatcher")
 	initClass, _ := syscall.UTF16PtrFromString("MiniKVMDndInitiator")
 	ghostClass, _ := syscall.UTF16PtrFromString("MiniKVMDndGhost")
+	progressClass, _ := syscall.UTF16PtrFromString("MiniKVMDndProgress")
 
 	cwc := dndWndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(dndWndClassExW{})),
@@ -1040,6 +1052,14 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 	}
 	procRegisterClassExWDnd.Call(uintptr(unsafe.Pointer(&gwc)))
 
+	pwc := dndWndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(dndWndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(progressWndProc),
+		HInstance:     hInst,
+		LpszClassName: progressClass,
+	}
+	procRegisterClassExWDnd.Call(uintptr(unsafe.Pointer(&pwc)))
+
 	catcherExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd | wsExNoActivateDnd)
 	// Initiator 不加 WS_EX_NOACTIVATE，供 DoDragDrop 启动前短暂取得前台焦点，保证 OLE 内部 SetCapture 生效。
 	initExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd)
@@ -1057,7 +1077,11 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 		ghostExStyle, uintptr(unsafe.Pointer(ghostClass)), 0, uintptr(wsPopupDnd),
 		0, 0, uintptr(ghostMinWidthDnd), uintptr(ghostHeightDnd), 0, 0, hInst, 0,
 	)
-	if catcherHwnd == 0 || initHwnd == 0 || ghostHwnd == 0 {
+	progressHwnd, _, _ := procCreateWindowExWDnd.Call(
+		ghostExStyle, uintptr(unsafe.Pointer(progressClass)), 0, uintptr(wsPopupDnd),
+		0, 0, uintptr(progressWidthDnd), uintptr(progressHeightDnd), 0, 0, hInst, 0,
+	)
+	if catcherHwnd == 0 || initHwnd == 0 || ghostHwnd == 0 || progressHwnd == 0 {
 		if catcherHwnd != 0 {
 			procDestroyWindowDnd.Call(catcherHwnd)
 		}
@@ -1067,14 +1091,18 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 		if ghostHwnd != 0 {
 			procDestroyWindowDnd.Call(ghostHwnd)
 		}
+		if progressHwnd != 0 {
+			procDestroyWindowDnd.Call(progressHwnd)
+		}
 		ready <- errors.New("CreateWindowExW for DnD windows failed")
 		return
 	}
 	// Alpha=1: visually invisible while still participating in hit-testing & OLE drag-drop.
 	procSetLayeredWinAttrDnd.Call(catcherHwnd, 0, 1, lwaAlphaDnd)
 	procSetLayeredWinAttrDnd.Call(initHwnd, 0, 1, lwaAlphaDnd)
-	// Ghost bubble: translucent dark pill (alpha=225), click-through via WS_EX_TRANSPARENT.
+	// Ghost bubble & progress card: translucent dark UI, click-through via WS_EX_TRANSPARENT.
 	procSetLayeredWinAttrDnd.Call(ghostHwnd, 0, 225, lwaAlphaDnd)
+	procSetLayeredWinAttrDnd.Call(progressHwnd, 0, 236, lwaAlphaDnd)
 
 	procRegisterDragDrop.Call(catcherHwnd, uintptr(unsafe.Pointer(&gDropTarget)))
 	defer func() {
@@ -1082,12 +1110,14 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 		procDestroyWindowDnd.Call(catcherHwnd)
 		procDestroyWindowDnd.Call(initHwnd)
 		procDestroyWindowDnd.Call(ghostHwnd)
+		procDestroyWindowDnd.Call(progressHwnd)
 	}()
 
 	b.mu.Lock()
 	b.catcherHwnd = catcherHwnd
 	b.initiatorHwnd = initHwnd
 	b.ghostHwnd = ghostHwnd
+	b.progressHwnd = progressHwnd
 	b.mu.Unlock()
 	ready <- nil
 
@@ -1295,6 +1325,132 @@ func ghostWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			if pen != 0 {
 				procDeleteObjectDnd.Call(pen)
+			}
+			procEndPaintDnd.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		}
+		return 0
+	}
+	ret, _, _ := procDefWindowProcWDnd.Call(hwnd, uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func progressWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmMouseActivate:
+		return maNoActivate
+	case wmEraseBkgndDnd:
+		return 1
+	case wmPaintDnd:
+		var ps dndPaintStruct
+		hdc, _, _ := procBeginPaintDnd.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		if hdc != 0 {
+			var rc dndRect
+			procGetClientRectDnd.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+
+			// Dark rounded card (#1C1E22 fill, #4B5058 border; COLORREF is 0x00BBGGRR).
+			bgBrush, _, _ := procCreateSolidBrushDnd.Call(0x00221E1C)
+			bgPen, _, _ := procCreatePenDnd.Call(psSolidDnd, 1, 0x0058504B)
+			oldBrush, _, _ := procSelectObjectDnd.Call(hdc, bgBrush)
+			oldPen, _, _ := procSelectObjectDnd.Call(hdc, bgPen)
+			procRoundRectDnd.Call(hdc, 0, 0, uintptr(rc.Right), uintptr(rc.Bottom), 18, 18)
+
+			winBeMu.Lock()
+			b := winBe
+			winBeMu.Unlock()
+			var title, sub string
+			var pct, state int
+			if b != nil {
+				b.mu.Lock()
+				title = b.progressTitle
+				sub = b.progressSub
+				pct = b.progressPct
+				state = b.progressState
+				b.mu.Unlock()
+			}
+			if pct < 0 {
+				pct = 0
+			}
+			if pct > 100 {
+				pct = 100
+			}
+
+			// Progress track & colored fill bar.
+			trackL, trackT, trackR, trackB := int32(14), int32(36), rc.Right-14, int32(44)
+			trackBrush, _, _ := procCreateSolidBrushDnd.Call(0x00443E3A)
+			trackPen, _, _ := procCreatePenDnd.Call(psSolidDnd, 1, 0x00443E3A)
+			procSelectObjectDnd.Call(hdc, trackBrush)
+			procSelectObjectDnd.Call(hdc, trackPen)
+			procRoundRectDnd.Call(hdc, uintptr(trackL), uintptr(trackT), uintptr(trackR), uintptr(trackB), 6, 6)
+
+			fillColor := uintptr(0x00FF840A) // #0A84FF in BGR
+			pctLabel := fmt.Sprintf("%d%%", pct)
+			pctColor := uintptr(0x00ECECEC)
+			if state > 0 {
+				fillColor = 0x0058D130 // #30D158 green
+				pctLabel = "✓"
+				pctColor = fillColor
+			} else if state < 0 {
+				fillColor = 0x003A45FF // #FF453A red
+				pctLabel = "✕"
+				pctColor = fillColor
+			}
+			fillW := (trackR - trackL) * int32(pct) / 100
+			if pct > 0 && fillW < 8 {
+				fillW = 8
+			}
+			fillBrush, _, _ := procCreateSolidBrushDnd.Call(fillColor)
+			fillPen, _, _ := procCreatePenDnd.Call(psSolidDnd, 1, fillColor)
+			if fillW > 0 {
+				procSelectObjectDnd.Call(hdc, fillBrush)
+				procSelectObjectDnd.Call(hdc, fillPen)
+				procRoundRectDnd.Call(hdc, uintptr(trackL), uintptr(trackT), uintptr(trackL+fillW), uintptr(trackB), 6, 6)
+			}
+
+			fontFace, _ := syscall.UTF16PtrFromString("Microsoft YaHei")
+			hTitle := int32(-14)
+			titleFont, _, _ := procCreateFontWDnd.Call(
+				uintptr(hTitle), 0, 0, 0, fwSemiBoldDnd, 0, 0, 0,
+				1, 0, 0, 5, 0, uintptr(unsafe.Pointer(fontFace)),
+			)
+			hSub := int32(-12)
+			subFont, _, _ := procCreateFontWDnd.Call(
+				uintptr(hSub), 0, 0, 0, fwMediumDnd, 0, 0, 0,
+				1, 0, 0, 5, 0, uintptr(unsafe.Pointer(fontFace)),
+			)
+
+			procSetBkModeDnd.Call(hdc, transparentBkDnd)
+			oldFont, _, _ := procSelectObjectDnd.Call(hdc, titleFont)
+			procSetTextColorDnd.Call(hdc, 0x00FFFFFF)
+			if title != "" {
+				u16 := utf16.Encode([]rune(title))
+				if len(u16) > 0 {
+					tRc := dndRect{Left: 14, Top: 10, Right: rc.Right - 64, Bottom: 30}
+					procDrawTextWDnd.Call(hdc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)), uintptr(unsafe.Pointer(&tRc)), dtVCenterDnd|dtSingleLineDnd|dtEndEllipsisDnd)
+				}
+			}
+			procSetTextColorDnd.Call(hdc, pctColor)
+			if u16 := utf16.Encode([]rune(pctLabel)); len(u16) > 0 {
+				pRc := dndRect{Left: rc.Right - 62, Top: 10, Right: rc.Right - 14, Bottom: 30}
+				procDrawTextWDnd.Call(hdc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)), uintptr(unsafe.Pointer(&pRc)), dtRightDnd|dtVCenterDnd|dtSingleLineDnd)
+			}
+
+			procSelectObjectDnd.Call(hdc, subFont)
+			procSetTextColorDnd.Call(hdc, 0x00C0C0C4)
+			if sub != "" {
+				u16 := utf16.Encode([]rune(sub))
+				if len(u16) > 0 {
+					sRc := dndRect{Left: 14, Top: 50, Right: rc.Right - 14, Bottom: 68}
+					procDrawTextWDnd.Call(hdc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)), uintptr(unsafe.Pointer(&sRc)), dtVCenterDnd|dtSingleLineDnd|dtEndEllipsisDnd)
+				}
+			}
+
+			procSelectObjectDnd.Call(hdc, oldFont)
+			procSelectObjectDnd.Call(hdc, oldBrush)
+			procSelectObjectDnd.Call(hdc, oldPen)
+			for _, obj := range []uintptr{titleFont, subFont, fillBrush, fillPen, trackBrush, trackPen, bgBrush, bgPen} {
+				if obj != 0 {
+					procDeleteObjectDnd.Call(obj)
+				}
 			}
 			procEndPaintDnd.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		}
@@ -1700,4 +1856,47 @@ func (b *windowsBackend) PerformDropPasteAt(x, y float64) {
 			time.Sleep(15 * time.Millisecond)
 		}
 	}
+}
+
+func (b *windowsBackend) ShowProgress(title, subtitle string, percent int, state int) {
+	b.mu.Lock()
+	b.progressTitle = title
+	b.progressSub = subtitle
+	b.progressPct = percent
+	b.progressState = state
+	b.mu.Unlock()
+	b.postSTA(func() {
+		b.mu.Lock()
+		hwnd := b.progressHwnd
+		b.mu.Unlock()
+		if hwnd == 0 {
+			return
+		}
+		var wa dndRect
+		var px, py int32
+		if ret, _, _ := procSystemParametersInfoWDnd.Call(spiGetWorkAreaDnd, 0, uintptr(unsafe.Pointer(&wa)), 0); ret != 0 && wa.Right > wa.Left && wa.Bottom > wa.Top {
+			px = wa.Right - progressWidthDnd - 16
+			py = wa.Bottom - progressHeightDnd - 16
+		} else {
+			sw, _, _ := procGetSystemMetricsDnd.Call(0)
+			sh, _, _ := procGetSystemMetricsDnd.Call(1)
+			px = int32(sw) - progressWidthDnd - 16
+			py = int32(sh) - progressHeightDnd - 56
+		}
+		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(px), uintptr(py), uintptr(progressWidthDnd), uintptr(progressHeightDnd), swpNoActivateDnd|swpShowWindowDnd)
+		procShowWindowDnd.Call(hwnd, swShowNADnd)
+		procInvalidateRectDnd.Call(hwnd, 0, 1)
+		procUpdateWindowDnd.Call(hwnd)
+	})
+}
+
+func (b *windowsBackend) HideProgress() {
+	b.postSTA(func() {
+		b.mu.Lock()
+		hwnd := b.progressHwnd
+		b.mu.Unlock()
+		if hwnd != 0 {
+			procShowWindowDnd.Call(hwnd, swHideDnd)
+		}
+	})
 }

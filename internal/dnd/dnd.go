@@ -54,6 +54,10 @@ type Backend interface {
 	// PerformDropPasteAt hides the ghost bubble, clicks (x, y) to activate the target window,
 	// waits briefly for focus, and sends the OS standard paste shortcut.
 	PerformDropPasteAt(x, y float64)
+	// ShowProgress displays or updates a corner floating transfer progress card (percent 0..100; state: 0=running, 1=done, -1=error).
+	ShowProgress(title, subtitle string, percent int, state int)
+	// HideProgress hides the floating transfer progress card.
+	HideProgress()
 	Stop()
 }
 

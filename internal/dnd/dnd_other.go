@@ -22,5 +22,7 @@ func (noopBackend) CancelTargetDrag()           {}
 func (noopBackend) ShowGhost(_, _ float64, _ string) {}
 func (noopBackend) MoveGhost(_, _ float64)      {}
 func (noopBackend) HideGhost()                  {}
-func (noopBackend) PerformDropPasteAt(_, _ float64) {}
-func (noopBackend) Stop()                       {}
+func (noopBackend) PerformDropPasteAt(_, _ float64)                {}
+func (noopBackend) ShowProgress(_, _ string, _, _ int)             {}
+func (noopBackend) HideProgress()                                  {}
+func (noopBackend) Stop()                                          {}
