@@ -28,19 +28,32 @@ func (p Payload) Empty() bool {
 	}
 }
 
-// Backend abstracts OS-native invisible dual-window drag handoff (Catcher + Initiator).
+// Backend abstracts OS-native invisible dual-window drag handoff (Catcher + Initiator)
+// as well as the follow-cursor ghost bubble + drop-paste workflow.
 type Backend interface {
 	Start(ctx context.Context) error
+	// SetPhysicalLeftDownFunc injects a live physical left mouse button state check.
+	// On Windows this drives IDropSource::QueryContinueDrag so synthetic drags never abort early.
+	SetPhysicalLeftDownFunc(fn func() bool)
 	// ProbeCapture positions an invisible Catcher window at screen coordinates (x, y)
 	// and waits up to timeout for an OS drag-enter event carrying transferable content.
 	ProbeCapture(x, y float64, timeout time.Duration) (Payload, bool)
 	// CancelSourceDrag hides Catcher and cancels the local OS drag safely (never moves/deletes source files).
 	CancelSourceDrag()
 	// BeginTargetDrag positions an invisible Initiator window at (x, y), injects a synthetic left click,
-	// and starts a native OS drag session. onEnd fires once the drag drops or cancels.
-	BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool)) error
+	// and starts a native OS drag session. onEnd fires once the drag drops or cancels with diagnostic detail.
+	BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool, detail string)) error
 	// CancelTargetDrag aborts an active target-side drag session safely.
 	CancelTargetDrag()
+	// ShowGhost displays a mouse-transparent follow-cursor capsule bubble near (x, y).
+	ShowGhost(x, y float64, label string)
+	// MoveGhost smoothly moves the ghost bubble near (x, y) clamped to screen bounds.
+	MoveGhost(x, y float64)
+	// HideGhost hides the ghost bubble immediately.
+	HideGhost()
+	// PerformDropPasteAt hides the ghost bubble, clicks (x, y) to activate the target window,
+	// waits briefly for focus, and sends the OS standard paste shortcut.
+	PerformDropPasteAt(x, y float64)
 	Stop()
 }
 

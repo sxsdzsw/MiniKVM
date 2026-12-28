@@ -17,15 +17,16 @@ type ClientView struct {
 }
 
 type SettingsView struct {
-	SwitchDelayMs     int  `json:"switch_delay_ms"`
-	InvertScroll      bool `json:"invert_scroll"`
-	CtrlAsCmd         bool `json:"ctrl_as_cmd"`
-	ClipboardEnabled  bool `json:"clipboard_enabled"`
-	ClipboardMaxMB    int  `json:"clipboard_max_mb"`
-	DragDropEnabled   bool `json:"drag_drop_enabled"`
-	DragDropMaxMB     int  `json:"drag_drop_max_mb"`
-	AutoUnlockEnabled bool `json:"auto_unlock_enabled"`
-	SyncUnlockPeers   bool `json:"sync_unlock_peers"`
+	SwitchDelayMs     int    `json:"switch_delay_ms"`
+	InvertScroll      bool   `json:"invert_scroll"`
+	CtrlAsCmd         bool   `json:"ctrl_as_cmd"`
+	ClipboardEnabled  bool   `json:"clipboard_enabled"`
+	ClipboardMaxMB    int    `json:"clipboard_max_mb"`
+	DragDropEnabled   bool   `json:"drag_drop_enabled"`
+	DragDropMaxMB     int    `json:"drag_drop_max_mb"`
+	DragDropMode      string `json:"drag_drop_mode"`
+	AutoUnlockEnabled bool   `json:"auto_unlock_enabled"`
+	SyncUnlockPeers   bool   `json:"sync_unlock_peers"`
 }
 
 type StatusResponse struct {
@@ -680,6 +681,13 @@ const indexHTML = `<!doctype html>
               <span>MB</span>
             </div>
           </div>
+          <div class="chk-row">
+            <span>投放模式:</span>
+            <select id="selDragDropMode" class="text-input" style="width:390px;font-family:inherit;">
+              <option value="native">原生拖拽接力（方案 B：支持拖入未打开的文件夹图标，默认）</option>
+              <option value="ghost_paste">跟手气泡 + 松手自动粘贴（方案 A：最稳，自动激活目标窗口并粘贴）</option>
+            </select>
+          </div>
           <div class="sub-hint">超过直拖上限的大文件将自动经后台 HTTP 通道下载到对端并写入剪贴板，避免阻塞手势；拖动软件标题栏撞边不会误切屏。</div>
         </div>
 
@@ -919,6 +927,7 @@ function syncModalSettings() {
   document.getElementById('chkCtrlAsCmd').checked = s.ctrl_as_cmd;
   document.getElementById('chkDragDropEnabled').checked = s.drag_drop_enabled !== false;
   document.getElementById('inDragDropMaxMB').value = s.drag_drop_max_mb || 100;
+  document.getElementById('selDragDropMode').value = (s.drag_drop_mode === 'ghost_paste') ? 'ghost_paste' : 'native';
   document.getElementById('chkAutoUnlockEnabled').checked = !!s.auto_unlock_enabled;
   document.getElementById('chkSyncUnlockPeers').checked = s.sync_unlock_peers !== false;
   const waitOn = s.switch_delay_ms > 0;
@@ -1034,6 +1043,7 @@ async function saveModalAndClose() {
     clipboard_max_mb: Math.max(1, parseInt(document.getElementById('inClipMaxMB').value || '10', 10)),
     drag_drop_enabled: document.getElementById('chkDragDropEnabled').checked,
     drag_drop_max_mb: Math.max(10, parseInt(document.getElementById('inDragDropMaxMB').value || '100', 10)),
+    drag_drop_mode: document.getElementById('selDragDropMode').value === 'ghost_paste' ? 'ghost_paste' : 'native',
     auto_unlock_enabled: document.getElementById('chkAutoUnlockEnabled').checked,
     sync_unlock_peers: document.getElementById('chkSyncUnlockPeers').checked
   };

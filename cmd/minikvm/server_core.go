@@ -108,6 +108,9 @@ func (a *miniKVMApp) startServerCore() error {
 		},
 	})
 	hook.SetSwitchDelayMs(sv.SwitchDelayMs)
+	if dndBe != nil {
+		dndBe.SetPhysicalLeftDownFunc(hook.IsLocalLeftButtonDown)
+	}
 
 	tcpSrv.OnConnect = a.registerPeer
 	tcpSrv.OnDisconnect = a.handleDisconnect
@@ -264,6 +267,9 @@ func (a *miniKVMApp) handleDisconnect(peer *netchan.ControlPeer) {
 	dndBe := a.dndBe
 	a.mu.Unlock()
 	a.addLog("客户端 %q 已断开连接", peer.DeviceID)
+	if dndBe != nil {
+		dndBe.HideGhost()
+	}
 	if wasFocused {
 		if dndBe != nil {
 			dndBe.CancelTargetDrag()

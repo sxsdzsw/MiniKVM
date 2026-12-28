@@ -3,7 +3,7 @@
 package dnd
 
 /*
-#cgo LDFLAGS: -framework AppKit -framework Foundation -framework CoreGraphics
+#cgo LDFLAGS: -framework AppKit -framework Foundation -framework CoreGraphics -framework ApplicationServices
 #include <stdlib.h>
 #include <stdint.h>
 
@@ -13,6 +13,10 @@ extern void mk_dnd_probe_hide(void);
 extern void mk_dnd_cancel_source(void);
 extern int mk_dnd_begin_target(double cgX, double cgY, int kind, const char *filesNewline, const void *data, int dataLen);
 extern void mk_dnd_cancel_target(void);
+extern void mk_dnd_ghost_show(double cgX, double cgY, const char *labelUTF8);
+extern void mk_dnd_ghost_move(double cgX, double cgY);
+extern void mk_dnd_ghost_hide(void);
+extern void mk_dnd_drop_paste_at(double cgX, double cgY);
 extern void mk_dnd_shutdown(void);
 */
 import "C"
@@ -35,10 +39,11 @@ const (
 )
 
 type darwinBackend struct {
-	mu          sync.Mutex
-	probeCh     chan Payload
-	probeActive bool
-	onTargetEnd func(completed bool)
+	mu                 sync.Mutex
+	probeCh            chan Payload
+	probeActive        bool
+	onTargetEnd        func(completed bool, detail string)
+	physicalLeftDownFn func() bool
 }
 
 var (
@@ -57,6 +62,12 @@ func (b *darwinBackend) Start(_ context.Context) error {
 	darwinMu.Unlock()
 	C.mk_dnd_init()
 	return nil
+}
+
+func (b *darwinBackend) SetPhysicalLeftDownFunc(fn func() bool) {
+	b.mu.Lock()
+	b.physicalLeftDownFn = fn
+	b.mu.Unlock()
 }
 
 func (b *darwinBackend) Stop() {
@@ -112,7 +123,7 @@ func (b *darwinBackend) CancelSourceDrag() {
 	C.mk_dnd_cancel_source()
 }
 
-func (b *darwinBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool)) error {
+func (b *darwinBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool, detail string)) error {
 	if payload.Empty() {
 		return errors.New("empty drag payload")
 	}
@@ -160,6 +171,24 @@ func (b *darwinBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fun
 
 func (b *darwinBackend) CancelTargetDrag() {
 	C.mk_dnd_cancel_target()
+}
+
+func (b *darwinBackend) ShowGhost(x, y float64, label string) {
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	C.mk_dnd_ghost_show(C.double(x), C.double(y), cLabel)
+}
+
+func (b *darwinBackend) MoveGhost(x, y float64) {
+	C.mk_dnd_ghost_move(C.double(x), C.double(y))
+}
+
+func (b *darwinBackend) HideGhost() {
+	C.mk_dnd_ghost_hide()
+}
+
+func (b *darwinBackend) PerformDropPasteAt(x, y float64) {
+	C.mk_dnd_drop_paste_at(C.double(x), C.double(y))
 }
 
 //export goDarwinDnDCaptured
@@ -214,18 +243,22 @@ func goDarwinDnDCaptured(kind C.int, filesCStr *C.char, dataPtr unsafe.Pointer, 
 }
 
 //export goDarwinDnDTargetEnded
-func goDarwinDnDTargetEnded(completed C.int) {
+func goDarwinDnDTargetEnded(completed C.int, detail *C.char) {
 	darwinMu.Lock()
 	b := darwinBe
 	darwinMu.Unlock()
 	if b == nil {
 		return
 	}
+	var detailStr string
+	if detail != nil {
+		detailStr = C.GoString(detail)
+	}
 	b.mu.Lock()
 	cb := b.onTargetEnd
 	b.onTargetEnd = nil
 	b.mu.Unlock()
 	if cb != nil {
-		go cb(completed != 0)
+		go cb(completed != 0, detailStr)
 	}
 }

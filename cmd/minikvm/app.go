@@ -100,6 +100,7 @@ func newMiniKVMApp(ctx context.Context) *miniKVMApp {
 			ClipboardMaxMB:    10,
 			DragDropEnabled:   true,
 			DragDropMaxMB:     100,
+			DragDropMode:      "native",
 			AutoUnlockEnabled: false,
 			SyncUnlockPeers:   true,
 		},
@@ -157,6 +158,7 @@ func (a *miniKVMApp) loadState() {
 	if st.Settings.DragDropMaxMB <= 0 {
 		st.Settings.DragDropMaxMB = 100
 	}
+	st.Settings.DragDropMode = normalizeDragDropMode(st.Settings.DragDropMode)
 	// 兼容旧版配置迁移：首次升级到 v2 自动开启跨屏拖放与同步解锁广播。
 	if st.ConfigVersion < currentConfigVersion {
 		st.Settings.DragDropEnabled = true
@@ -315,6 +317,7 @@ func (a *miniKVMApp) StopService() error {
 	a.mu.Unlock()
 
 	if dndBe != nil {
+		dndBe.HideGhost()
 		dndBe.Stop()
 	}
 	if cancel != nil {
@@ -382,6 +385,13 @@ func (a *miniKVMApp) ResetLayout() {
 	a.addLog("屏幕布局已重置")
 }
 
+func normalizeDragDropMode(mode string) string {
+	if mode == "ghost_paste" {
+		return "ghost_paste"
+	}
+	return "native"
+}
+
 func (a *miniKVMApp) UpdateSettings(sv webui.SettingsView) {
 	if sv.SwitchDelayMs < 0 {
 		sv.SwitchDelayMs = 0
@@ -392,6 +402,7 @@ func (a *miniKVMApp) UpdateSettings(sv webui.SettingsView) {
 	if sv.DragDropMaxMB <= 0 {
 		sv.DragDropMaxMB = 100
 	}
+	sv.DragDropMode = normalizeDragDropMode(sv.DragDropMode)
 	a.mu.Lock()
 	a.settings = sv
 	a.saveStateLocked()
@@ -408,8 +419,8 @@ func (a *miniKVMApp) UpdateSettings(sv webui.SettingsView) {
 		cm.SetMaxInlineMB(sv.ClipboardMaxMB)
 	}
 	a.unlockMgr.SetEnabled(sv.AutoUnlockEnabled)
-	a.addLog("设置已更新：切屏延迟=%dms, 剪贴板=%v(%dMB), 跨屏拖放=%v(%dMB), 自动解锁=%v, 同步解锁=%v",
-		sv.SwitchDelayMs, sv.ClipboardEnabled, sv.ClipboardMaxMB, sv.DragDropEnabled, sv.DragDropMaxMB, sv.AutoUnlockEnabled, sv.SyncUnlockPeers)
+	a.addLog("设置已更新：切屏延迟=%dms, 剪贴板=%v(%dMB), 跨屏拖放=%v(%dMB, 模式=%s), 自动解锁=%v, 同步解锁=%v",
+		sv.SwitchDelayMs, sv.ClipboardEnabled, sv.ClipboardMaxMB, sv.DragDropEnabled, sv.DragDropMaxMB, sv.DragDropMode, sv.AutoUnlockEnabled, sv.SyncUnlockPeers)
 }
 
 func (a *miniKVMApp) SaveUnlockCredential(secret string) error {

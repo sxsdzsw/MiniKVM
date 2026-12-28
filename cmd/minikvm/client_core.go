@@ -60,15 +60,21 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 		a.mu.Unlock()
 		if dndBe != nil {
 			dndBe.CancelTargetDrag()
+			dndBe.HideGhost()
 		}
 		a.addLog("连接服务器 %s 失败: %v（2秒后重试）", masterTCP, err)
 	}
 
+	var dragReleasedFlag atomic.Bool
 	fileSrv := netchan.NewFileServer(httpListen, publicHTTPHost, a.cfg.Network.FileRateLimitMBps)
 	dndBe := dnd.NewBackend()
 	if err := dndBe.Start(ctx); err != nil {
 		a.addLog("初始化跨屏拖放组件失败（仅影响拖放，不影响键鼠）: %v", err)
 		dndBe = nil
+	} else {
+		dndBe.SetPhysicalLeftDownFunc(func() bool {
+			return !dragReleasedFlag.Load()
+		})
 	}
 
 	injector.SetOnReturnEdge(func(normY float64) {
@@ -130,7 +136,6 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 		}
 	}()
 
-	var dragReleasedFlag atomic.Bool
 	go func() {
 		tcpClient.Run(ctx, func(_ *netchan.ControlPeer, ptype proto.PacketType, payload []byte) {
 			switch ptype {
@@ -186,6 +191,9 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 							_ = a.unlockMgr.TriggerAutoUnlock("focus_enter")
 						}()
 					} else {
+						if dndBe != nil {
+							dndBe.HideGhost()
+						}
 						injector.OnFocusLeave()
 						tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s -> %s) — 待命", compName, masterIP))
 					}

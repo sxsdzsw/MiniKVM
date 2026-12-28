@@ -5,6 +5,7 @@ package dnd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -41,19 +42,26 @@ const (
 	dataDirGet      uint32 = 1
 	gmemMoveableDnd        = 0x0002
 
-	wsPopupDnd        = 0x80000000
-	wsExTopMostDnd    = 0x00000008
-	wsExToolWindowDnd = 0x00000080
-	wsExLayeredDnd    = 0x00080000
-	wsExNoActivateDnd = 0x08000000
-	lwaAlphaDnd       = 0x00000002
-	hwndTopMostDnd    = ^uintptr(0)
-	swHideDnd         = 0
-	swShowNADnd       = 8
-	swpNoActivateDnd  = 0x0010
-	swpShowWindowDnd  = 0x0040
-	maNoActivate      = 3
+	wsPopupDnd         = 0x80000000
+	wsExTopMostDnd     = 0x00000008
+	wsExTransparentDnd = 0x00000020
+	wsExToolWindowDnd  = 0x00000080
+	wsExLayeredDnd     = 0x00080000
+	wsExNoActivateDnd  = 0x08000000
+	lwaAlphaDnd        = 0x00000002
+	hwndTopMostDnd     = ^uintptr(0)
+	swHideDnd          = 0
+	swShowDnd          = 5
+	swShowNADnd        = 8
+	swpNoSizeDnd       = 0x0001
+	swpNoZOrderDnd     = 0x0004
+	swpNoActivateDnd   = 0x0010
+	swpShowWindowDnd   = 0x0040
+	maActivate         = 1
+	maNoActivate       = 3
 
+	wmPaintDnd      = 0x000F
+	wmEraseBkgndDnd = 0x0014
 	wmMouseActivate = 0x0021
 	wmLButtonDownD  = 0x0201
 	wmAppJob        = 0x8000 + 40
@@ -65,12 +73,29 @@ const (
 	mouseLeftDownDnd uint32 = 0x0002
 	mouseLeftUpDnd   uint32 = 0x0004
 	keyUpDnd         uint32 = 0x0002
+	vkControlDnd     uint16 = 0x11
 	vkEscapeDnd      uint16 = 0x1B
+	vkVDnd           uint16 = 0x56
+
+	miniKVMInjectedTagDnd uintptr = 0x4D4B564D
+
+	initiatorSizeDnd int32 = 160
+	ghostHeightDnd   int32 = 34
+	ghostMinWidthDnd int32 = 156
+	ghostMaxWidthDnd int32 = 340
+
+	transparentBkDnd = 1
+	psSolidDnd       = 0
+	fwMediumDnd      = 500
+	dtVCenterDnd     = 0x00000004
+	dtSingleLineDnd  = 0x00000020
+	dtEndEllipsisDnd = 0x00008000
 )
 
 var (
 	ole32Dnd    = syscall.NewLazyDLL("ole32.dll")
 	user32Dnd   = syscall.NewLazyDLL("user32.dll")
+	gdi32Dnd    = syscall.NewLazyDLL("gdi32.dll")
 	kernel32Dnd = syscall.NewLazyDLL("kernel32.dll")
 	shell32Dnd  = syscall.NewLazyDLL("shell32.dll")
 
@@ -92,14 +117,31 @@ var (
 	procPostMessageWDnd        = user32Dnd.NewProc("PostMessageW")
 	procPostQuitMessageDnd     = user32Dnd.NewProc("PostQuitMessage")
 	procSetWindowPosDnd        = user32Dnd.NewProc("SetWindowPos")
+	procSetForegroundWindowDnd = user32Dnd.NewProc("SetForegroundWindow")
+	procBringWindowToTopDnd    = user32Dnd.NewProc("BringWindowToTop")
 	procShowWindowDnd          = user32Dnd.NewProc("ShowWindow")
 	procUpdateWindowDnd        = user32Dnd.NewProc("UpdateWindow")
+	procInvalidateRectDnd      = user32Dnd.NewProc("InvalidateRect")
+	procGetClientRectDnd       = user32Dnd.NewProc("GetClientRect")
+	procBeginPaintDnd          = user32Dnd.NewProc("BeginPaint")
+	procEndPaintDnd            = user32Dnd.NewProc("EndPaint")
+	procDrawTextWDnd           = user32Dnd.NewProc("DrawTextW")
 	procGetSystemMetricsDnd    = user32Dnd.NewProc("GetSystemMetrics")
 	procSetLayeredWinAttrDnd   = user32Dnd.NewProc("SetLayeredWindowAttributes")
+	procGetCursorPosDnd        = user32Dnd.NewProc("GetCursorPos")
 	procSetCursorPosDnd        = user32Dnd.NewProc("SetCursorPos")
 	procSendInputDnd           = user32Dnd.NewProc("SendInput")
 	procRegisterClipFormatWDnd = user32Dnd.NewProc("RegisterClipboardFormatW")
 	procSetThreadDpiAwareDnd   = user32Dnd.NewProc("SetThreadDpiAwarenessContext")
+
+	procCreateSolidBrushDnd = gdi32Dnd.NewProc("CreateSolidBrush")
+	procCreatePenDnd        = gdi32Dnd.NewProc("CreatePen")
+	procSelectObjectDnd     = gdi32Dnd.NewProc("SelectObject")
+	procDeleteObjectDnd     = gdi32Dnd.NewProc("DeleteObject")
+	procRoundRectDnd        = gdi32Dnd.NewProc("RoundRect")
+	procSetBkModeDnd        = gdi32Dnd.NewProc("SetBkMode")
+	procSetTextColorDnd     = gdi32Dnd.NewProc("SetTextColor")
+	procCreateFontWDnd      = gdi32Dnd.NewProc("CreateFontW")
 
 	procGetModuleHandleWDnd    = kernel32Dnd.NewProc("GetModuleHandleW")
 	procGlobalAllocDnd         = kernel32Dnd.NewProc("GlobalAlloc")
@@ -171,6 +213,29 @@ type dndMsg struct {
 	Time    uint32
 	PtX     int32
 	PtY     int32
+}
+
+type dndPoint struct {
+	X int32
+	Y int32
+}
+
+type dndRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+// PAINTSTRUCT on Windows amd64 (exact 72-byte ABI layout).
+type dndPaintStruct struct {
+	Hdc         uintptr
+	FErase      int32
+	RcPaint     dndRect
+	FRestore    int32
+	FIncUpdate  int32
+	RgbReserved [32]byte
+	_           [4]byte
 }
 
 type dndMouseInput struct {
@@ -420,6 +485,17 @@ func dsQueryContinueDrag(_, fEscapePressed, grfKeyState uintptr) uintptr {
 	winBeMu.Unlock()
 	if fEscapePressed != 0 || (b != nil && b.targetCancel.Load()) {
 		return dragDropSCancel
+	}
+	if b != nil {
+		b.mu.Lock()
+		leftFn := b.physicalLeftDownFn
+		b.mu.Unlock()
+		if leftFn != nil {
+			if leftFn() {
+				return sOK
+			}
+			return dragDropSDrop
+		}
 	}
 	if (uint32(grfKeyState) & mkLButton) == 0 {
 		return dragDropSDrop
@@ -790,17 +866,22 @@ type windowsBackend struct {
 	started       bool
 	catcherHwnd   uintptr
 	initiatorHwnd uintptr
+	ghostHwnd     uintptr
+	ghostText     string
+	ghostW        int32
 	jobs          chan func()
 	stopCh        chan struct{}
 
 	probeCh     chan Payload
 	probeActive bool
 
-	pendingTarget   Payload
-	awaitingLDown   bool
-	targetGen       uint64
-	targetOnEnd     func(completed bool)
-	targetCancel    atomic.Bool
+	physicalLeftDownFn func() bool
+
+	pendingTarget Payload
+	awaitingLDown bool
+	targetGen     uint64
+	targetOnEnd   func(completed bool, detail string)
+	targetCancel  atomic.Bool
 }
 
 // NewBackend returns the Windows pure-Go OLE/COM dual-window drag-and-drop backend.
@@ -809,6 +890,12 @@ func NewBackend() Backend {
 		jobs:   make(chan func(), 32),
 		stopCh: make(chan struct{}),
 	}
+}
+
+func (b *windowsBackend) SetPhysicalLeftDownFunc(fn func() bool) {
+	b.mu.Lock()
+	b.physicalLeftDownFn = fn
+	b.mu.Unlock()
 }
 
 func (b *windowsBackend) Start(ctx context.Context) error {
@@ -901,6 +988,7 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 	hInst, _, _ := procGetModuleHandleWDnd.Call(0)
 	catcherClass, _ := syscall.UTF16PtrFromString("MiniKVMDndCatcher")
 	initClass, _ := syscall.UTF16PtrFromString("MiniKVMDndInitiator")
+	ghostClass, _ := syscall.UTF16PtrFromString("MiniKVMDndGhost")
 
 	cwc := dndWndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(dndWndClassExW{})),
@@ -918,33 +1006,62 @@ func (b *windowsBackend) staLoop(ready chan<- error) {
 	}
 	procRegisterClassExWDnd.Call(uintptr(unsafe.Pointer(&iwc)))
 
-	exStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd | wsExNoActivateDnd)
+	gwc := dndWndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(dndWndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(ghostWndProc),
+		HInstance:     hInst,
+		LpszClassName: ghostClass,
+	}
+	procRegisterClassExWDnd.Call(uintptr(unsafe.Pointer(&gwc)))
+
+	catcherExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd | wsExNoActivateDnd)
+	// Initiator 不加 WS_EX_NOACTIVATE，确保合成左键命中后 OLE DoDragDrop 能获得完整前台/捕获上下文。
+	initExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd)
+	ghostExStyle := uintptr(wsExTopMostDnd | wsExToolWindowDnd | wsExLayeredDnd | wsExTransparentDnd | wsExNoActivateDnd)
+
 	catcherHwnd, _, _ := procCreateWindowExWDnd.Call(
-		exStyle, uintptr(unsafe.Pointer(catcherClass)), 0, uintptr(wsPopupDnd),
+		catcherExStyle, uintptr(unsafe.Pointer(catcherClass)), 0, uintptr(wsPopupDnd),
 		0, 0, 64, 64, 0, 0, hInst, 0,
 	)
 	initHwnd, _, _ := procCreateWindowExWDnd.Call(
-		exStyle, uintptr(unsafe.Pointer(initClass)), 0, uintptr(wsPopupDnd),
-		0, 0, 64, 64, 0, 0, hInst, 0,
+		initExStyle, uintptr(unsafe.Pointer(initClass)), 0, uintptr(wsPopupDnd),
+		0, 0, uintptr(initiatorSizeDnd), uintptr(initiatorSizeDnd), 0, 0, hInst, 0,
 	)
-	if catcherHwnd == 0 || initHwnd == 0 {
+	ghostHwnd, _, _ := procCreateWindowExWDnd.Call(
+		ghostExStyle, uintptr(unsafe.Pointer(ghostClass)), 0, uintptr(wsPopupDnd),
+		0, 0, uintptr(ghostMinWidthDnd), uintptr(ghostHeightDnd), 0, 0, hInst, 0,
+	)
+	if catcherHwnd == 0 || initHwnd == 0 || ghostHwnd == 0 {
+		if catcherHwnd != 0 {
+			procDestroyWindowDnd.Call(catcherHwnd)
+		}
+		if initHwnd != 0 {
+			procDestroyWindowDnd.Call(initHwnd)
+		}
+		if ghostHwnd != 0 {
+			procDestroyWindowDnd.Call(ghostHwnd)
+		}
 		ready <- errors.New("CreateWindowExW for DnD windows failed")
 		return
 	}
 	// Alpha=1: visually invisible while still participating in hit-testing & OLE drag-drop.
 	procSetLayeredWinAttrDnd.Call(catcherHwnd, 0, 1, lwaAlphaDnd)
 	procSetLayeredWinAttrDnd.Call(initHwnd, 0, 1, lwaAlphaDnd)
+	// Ghost bubble: translucent dark pill (alpha=225), click-through via WS_EX_TRANSPARENT.
+	procSetLayeredWinAttrDnd.Call(ghostHwnd, 0, 225, lwaAlphaDnd)
 
 	procRegisterDragDrop.Call(catcherHwnd, uintptr(unsafe.Pointer(&gDropTarget)))
 	defer func() {
 		procRevokeDragDrop.Call(catcherHwnd)
 		procDestroyWindowDnd.Call(catcherHwnd)
 		procDestroyWindowDnd.Call(initHwnd)
+		procDestroyWindowDnd.Call(ghostHwnd)
 	}()
 
 	b.mu.Lock()
 	b.catcherHwnd = catcherHwnd
 	b.initiatorHwnd = initHwnd
+	b.ghostHwnd = ghostHwnd
 	b.mu.Unlock()
 	ready <- nil
 
@@ -989,7 +1106,7 @@ func catcherWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmMouseActivate:
-		return maNoActivate
+		return maActivate
 	case wmLButtonDownD:
 		winBeMu.Lock()
 		b := winBe
@@ -1010,7 +1127,7 @@ func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 
 		// 将发起窗移至屏幕外 1x1 保持有效但不遮挡目标文件夹，等 DoDragDrop 结束后再隐藏。
 		offscreen := int32(-32000)
-		procSetWindowPosDnd.Call(hwnd, 0, uintptr(offscreen), uintptr(offscreen), 1, 1, swpNoActivateDnd|0x0004)
+		procSetWindowPosDnd.Call(hwnd, 0, uintptr(offscreen), uintptr(offscreen), 1, 1, swpNoActivateDnd|swpNoZOrderDnd)
 
 		var pDataObj uintptr
 		var needRelease bool
@@ -1030,6 +1147,7 @@ func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 			mv.Type = inputMouseDnd
 			mv.Mi.Dx = 1
 			mv.Mi.DwFlags = mouseMoveDnd
+			mv.Mi.DwExtraInfo = miniKVMInjectedTagDnd
 			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
 		})
 
@@ -1046,7 +1164,86 @@ func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 			releaseCOMObject(pDataObj)
 		}
 		if onEnd != nil {
-			go onEnd(hr == dragDropSDrop && effect != dropEffectNone)
+			detail := fmt.Sprintf("hr=0x%08x effect=%d shell=%v", hr, effect, needRelease)
+			go onEnd(hr == dragDropSDrop && effect != dropEffectNone, detail)
+		}
+		return 0
+	}
+	ret, _, _ := procDefWindowProcWDnd.Call(hwnd, uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func ghostWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmMouseActivate:
+		return maNoActivate
+	case wmEraseBkgndDnd:
+		return 1
+	case wmPaintDnd:
+		var ps dndPaintStruct
+		hdc, _, _ := procBeginPaintDnd.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		if hdc != 0 {
+			var rc dndRect
+			procGetClientRectDnd.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+
+			// Dark rounded capsule (#1E2024 fill, #4E545A 1px border).
+			brush, _, _ := procCreateSolidBrushDnd.Call(0x0024201E)
+			pen, _, _ := procCreatePenDnd.Call(psSolidDnd, 1, 0x005A544E)
+			oldBrush, _, _ := procSelectObjectDnd.Call(hdc, brush)
+			oldPen, _, _ := procSelectObjectDnd.Call(hdc, pen)
+			procRoundRectDnd.Call(hdc, 0, 0, uintptr(rc.Right), uintptr(rc.Bottom), 16, 16)
+
+			fontFace, _ := syscall.UTF16PtrFromString("Microsoft YaHei")
+			negHeight := int32(-14)
+			font, _, _ := procCreateFontWDnd.Call(
+				uintptr(negHeight), 0, 0, 0, fwMediumDnd, 0, 0, 0,
+				1, 0, 0, 5, 0, uintptr(unsafe.Pointer(fontFace)),
+			)
+			oldFont, _, _ := procSelectObjectDnd.Call(hdc, font)
+			procSetBkModeDnd.Call(hdc, transparentBkDnd)
+			procSetTextColorDnd.Call(hdc, 0x00FFFFFF)
+
+			winBeMu.Lock()
+			b := winBe
+			winBeMu.Unlock()
+			var label string
+			if b != nil {
+				b.mu.Lock()
+				label = b.ghostText
+				b.mu.Unlock()
+			}
+			if label != "" {
+				u16 := utf16.Encode([]rune(label))
+				if len(u16) > 0 {
+					textRc := dndRect{
+						Left:   12,
+						Top:    0,
+						Right:  rc.Right - 12,
+						Bottom: rc.Bottom,
+					}
+					procDrawTextWDnd.Call(
+						hdc,
+						uintptr(unsafe.Pointer(&u16[0])),
+						uintptr(len(u16)),
+						uintptr(unsafe.Pointer(&textRc)),
+						dtVCenterDnd|dtSingleLineDnd|dtEndEllipsisDnd,
+					)
+				}
+			}
+
+			procSelectObjectDnd.Call(hdc, oldFont)
+			procSelectObjectDnd.Call(hdc, oldBrush)
+			procSelectObjectDnd.Call(hdc, oldPen)
+			if font != 0 {
+				procDeleteObjectDnd.Call(font)
+			}
+			if brush != 0 {
+				procDeleteObjectDnd.Call(brush)
+			}
+			if pen != 0 {
+				procDeleteObjectDnd.Call(pen)
+			}
+			procEndPaintDnd.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		}
 		return 0
 	}
@@ -1111,6 +1308,7 @@ func (b *windowsBackend) ProbeCapture(x, y float64, timeout time.Duration) (Payl
 			mv.Type = inputMouseDnd
 			mv.Mi.Dx = nudgeDX
 			mv.Mi.DwFlags = mouseMoveDnd
+			mv.Mi.DwExtraInfo = miniKVMInjectedTagDnd
 			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
 		})
 	})
@@ -1159,18 +1357,20 @@ func (b *windowsBackend) CancelSourceDrag() {
 			procShowWindowDnd.Call(hwnd, swHideDnd)
 		}
 	})
-	// 发一次 Escape 键优雅取消源端 DoDragDrop，绝不移动或删除原文件。
+	// 发一次带 MiniKVM 标记的 Escape 键优雅取消源端 DoDragDrop，防止被低级钩子转发给远端。
 	var down, up dndKeybdInput
 	down.Type = inputKeybdDnd
 	down.Ki.WVk = vkEscapeDnd
+	down.Ki.DwExtraInfo = miniKVMInjectedTagDnd
 	up.Type = inputKeybdDnd
 	up.Ki.WVk = vkEscapeDnd
 	up.Ki.DwFlags = keyUpDnd
+	up.Ki.DwExtraInfo = miniKVMInjectedTagDnd
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
 }
 
-func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool)) error {
+func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd func(completed bool, detail string)) error {
 	if payload.Empty() {
 		return errors.New("empty drag payload")
 	}
@@ -1185,6 +1385,7 @@ func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fu
 	b.targetCancel.Store(false)
 
 	ix, iy := int32(x), int32(y)
+	half := initiatorSizeDnd / 2
 	ok := b.postSTA(func() {
 		b.mu.Lock()
 		hwnd := b.initiatorHwnd
@@ -1193,8 +1394,10 @@ func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fu
 			return
 		}
 		procSetCursorPosDnd.Call(uintptr(ix), uintptr(iy))
-		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(ix-32), uintptr(iy-32), 64, 64, swpNoActivateDnd|swpShowWindowDnd)
-		procShowWindowDnd.Call(hwnd, swShowNADnd)
+		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(ix-half), uintptr(iy-half), uintptr(initiatorSizeDnd), uintptr(initiatorSizeDnd), swpShowWindowDnd)
+		procSetForegroundWindowDnd.Call(hwnd)
+		procBringWindowToTopDnd.Call(hwnd)
+		procShowWindowDnd.Call(hwnd, swShowDnd)
 		procUpdateWindowDnd.Call(hwnd)
 	})
 	if !ok {
@@ -1205,19 +1408,32 @@ func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fu
 		return errors.New("Windows DnD STA loop not running")
 	}
 
-	// 延迟 20ms 确保 DWM 已刷新透明发起窗命中区域，再注入合成左键按下触发 WM_LBUTTONDOWN -> DoDragDrop。
+	// 延迟 20ms 在 STA 线程内重读实时光标并重对齐 160x160 发起窗，再注入带标记左键按下触发 WM_LBUTTONDOWN -> DoDragDrop。
 	time.AfterFunc(20*time.Millisecond, func() {
-		b.mu.Lock()
-		active := b.targetGen == gen && b.awaitingLDown
-		b.mu.Unlock()
-		if !active {
-			return
-		}
-		procSetCursorPosDnd.Call(uintptr(ix), uintptr(iy))
-		var down dndMouseInput
-		down.Type = inputMouseDnd
-		down.Mi.DwFlags = mouseLeftDownDnd
-		procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
+		b.postSTA(func() {
+			b.mu.Lock()
+			active := b.targetGen == gen && b.awaitingLDown
+			hwnd := b.initiatorHwnd
+			b.mu.Unlock()
+			if !active || hwnd == 0 {
+				return
+			}
+			var pt dndPoint
+			cx, cy := ix, iy
+			if ret, _, _ := procGetCursorPosDnd.Call(uintptr(unsafe.Pointer(&pt))); ret != 0 {
+				cx, cy = pt.X, pt.Y
+			}
+			procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(cx-half), uintptr(cy-half), uintptr(initiatorSizeDnd), uintptr(initiatorSizeDnd), swpShowWindowDnd)
+			procSetForegroundWindowDnd.Call(hwnd)
+			procBringWindowToTopDnd.Call(hwnd)
+			procUpdateWindowDnd.Call(hwnd)
+
+			var down dndMouseInput
+			down.Type = inputMouseDnd
+			down.Mi.DwFlags = mouseLeftDownDnd
+			down.Mi.DwExtraInfo = miniKVMInjectedTagDnd
+			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
+		})
 	})
 
 	// 600ms 看门狗：若未命中 Initiator，立即清理窗口并回调失败，绝不残留透明遮罩。
@@ -1237,7 +1453,7 @@ func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fu
 				}
 			})
 			if cb != nil {
-				cb(false)
+				cb(false, "watchdog timeout: WM_LBUTTONDOWN not received")
 			}
 			return
 		}
@@ -1262,5 +1478,133 @@ func (b *windowsBackend) CancelTargetDrag() {
 	var up dndMouseInput
 	up.Type = inputMouseDnd
 	up.Mi.DwFlags = mouseLeftUpDnd
+	up.Mi.DwExtraInfo = miniKVMInjectedTagDnd
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
+}
+
+func ghostWidthForLabel(label string) int32 {
+	w := int32(len([]rune(label))*11 + 28)
+	if w < ghostMinWidthDnd {
+		w = ghostMinWidthDnd
+	}
+	if w > ghostMaxWidthDnd {
+		w = ghostMaxWidthDnd
+	}
+	return w
+}
+
+func clampGhostPos(x, y float64, w, h int32) (int32, int32) {
+	gx, gy := int32(x)+18, int32(y)+18
+	vLeft, _, _ := procGetSystemMetricsDnd.Call(76)
+	vTop, _, _ := procGetSystemMetricsDnd.Call(77)
+	vWidth, _, _ := procGetSystemMetricsDnd.Call(78)
+	vHeight, _, _ := procGetSystemMetricsDnd.Call(79)
+	if int32(vWidth) > 0 && int32(vHeight) > 0 {
+		vRight := int32(vLeft) + int32(vWidth)
+		vBottom := int32(vTop) + int32(vHeight)
+		if gx+w > vRight-8 {
+			gx = int32(x) - w - 14
+		}
+		if gx < int32(vLeft)+8 {
+			gx = int32(vLeft) + 8
+		}
+		if gy+h > vBottom-8 {
+			gy = int32(y) - h - 14
+		}
+		if gy < int32(vTop)+8 {
+			gy = int32(vTop) + 8
+		}
+	}
+	return gx, gy
+}
+
+func (b *windowsBackend) ShowGhost(x, y float64, label string) {
+	w := ghostWidthForLabel(label)
+	b.mu.Lock()
+	b.ghostText = label
+	b.ghostW = w
+	b.mu.Unlock()
+	b.postSTA(func() {
+		b.mu.Lock()
+		hwnd := b.ghostHwnd
+		b.mu.Unlock()
+		if hwnd == 0 {
+			return
+		}
+		gx, gy := clampGhostPos(x, y, w, ghostHeightDnd)
+		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(gx), uintptr(gy), uintptr(w), uintptr(ghostHeightDnd), swpNoActivateDnd|swpShowWindowDnd)
+		procShowWindowDnd.Call(hwnd, swShowNADnd)
+		procInvalidateRectDnd.Call(hwnd, 0, 1)
+		procUpdateWindowDnd.Call(hwnd)
+	})
+}
+
+func (b *windowsBackend) MoveGhost(x, y float64) {
+	b.postSTA(func() {
+		b.mu.Lock()
+		hwnd := b.ghostHwnd
+		w := b.ghostW
+		b.mu.Unlock()
+		if hwnd == 0 {
+			return
+		}
+		if w <= 0 {
+			w = ghostMinWidthDnd
+		}
+		gx, gy := clampGhostPos(x, y, w, ghostHeightDnd)
+		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(gx), uintptr(gy), 0, 0, swpNoSizeDnd|swpNoActivateDnd)
+	})
+}
+
+func (b *windowsBackend) HideGhost() {
+	b.postSTA(func() {
+		b.mu.Lock()
+		hwnd := b.ghostHwnd
+		b.mu.Unlock()
+		if hwnd != 0 {
+			procShowWindowDnd.Call(hwnd, swHideDnd)
+		}
+	})
+}
+
+func (b *windowsBackend) PerformDropPasteAt(x, y float64) {
+	b.HideGhost()
+
+	ix, iy := int32(x), int32(y)
+	procSetCursorPosDnd.Call(uintptr(ix), uintptr(iy))
+
+	var down, up dndMouseInput
+	down.Type = inputMouseDnd
+	down.Mi.DwFlags = mouseLeftDownDnd
+	down.Mi.DwExtraInfo = miniKVMInjectedTagDnd
+	up.Type = inputMouseDnd
+	up.Mi.DwFlags = mouseLeftUpDnd
+	up.Mi.DwExtraInfo = miniKVMInjectedTagDnd
+	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
+	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&up)), unsafe.Sizeof(up))
+
+	time.Sleep(100 * time.Millisecond)
+
+	keys := [4]dndKeybdInput{}
+	keys[0].Type = inputKeybdDnd
+	keys[0].Ki.WVk = vkControlDnd
+	keys[0].Ki.DwExtraInfo = miniKVMInjectedTagDnd
+
+	keys[1].Type = inputKeybdDnd
+	keys[1].Ki.WVk = vkVDnd
+	keys[1].Ki.DwExtraInfo = miniKVMInjectedTagDnd
+
+	keys[2].Type = inputKeybdDnd
+	keys[2].Ki.WVk = vkVDnd
+	keys[2].Ki.DwFlags = keyUpDnd
+	keys[2].Ki.DwExtraInfo = miniKVMInjectedTagDnd
+
+	keys[3].Type = inputKeybdDnd
+	keys[3].Ki.WVk = vkControlDnd
+	keys[3].Ki.DwFlags = keyUpDnd
+	keys[3].Ki.DwExtraInfo = miniKVMInjectedTagDnd
+
+	for i := range keys {
+		procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&keys[i])), unsafe.Sizeof(keys[i]))
+	}
 }

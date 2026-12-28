@@ -1,15 +1,20 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 extern void goDarwinDnDCaptured(int kind, const char *filesCStr, const void *dataPtr, int dataLen);
-extern void goDarwinDnDTargetEnded(int completed);
+extern void goDarwinDnDTargetEnded(int completed, const char *detail);
 
 static const int kMKDragFiles = 1;
 static const int kMKDragImage = 2;
 static const int kMKDragText  = 3;
 static const int64_t kMKDndEventTag = 0x4D4B444E; // "MKDN"
+static const CGFloat kMKInitiatorSize = 160.0;
 
 static CGFloat mk_primary_display_height(void) {
     CGRect b = CGDisplayBounds(CGMainDisplayID());
@@ -22,16 +27,43 @@ static NSRect mk_panel_rect_for_cg_point(double cgX, double cgY, CGFloat size) {
     return NSMakeRect((CGFloat)cgX - size * 0.5, cocoaY - size * 0.5, size, size);
 }
 
+static CGRect mk_display_bounds_for_point(double cgX, double cgY) {
+    CGDirectDisplayID disp = CGMainDisplayID();
+    uint32_t count = 0;
+    if (CGGetDisplaysWithPoint(CGPointMake(cgX, cgY), 1, &disp, &count) == kCGErrorSuccess && count > 0) {
+        return CGDisplayBounds(disp);
+    }
+    return CGDisplayBounds(CGMainDisplayID());
+}
+
+static NSRect mk_ghost_rect_for_cg_point(double cgX, double cgY, CGFloat w, CGFloat h) {
+    CGRect db = mk_display_bounds_for_point(cgX, cgY);
+    CGFloat gx = (CGFloat)cgX + 18.0;
+    CGFloat gy = (CGFloat)cgY + 18.0;
+    CGFloat maxX = db.origin.x + db.size.width - w - 8.0;
+    CGFloat maxY = db.origin.y + db.size.height - h - 8.0;
+    if (gx > maxX) gx = maxX;
+    if (gx < db.origin.x + 8.0) gx = db.origin.x + 8.0;
+    if (gy > maxY) gy = maxY;
+    if (gy < db.origin.y + 8.0) gy = db.origin.y + 8.0;
+
+    CGFloat primaryH = mk_primary_display_height();
+    CGFloat cocoaY = primaryH - (gy + h);
+    return NSMakeRect(gx, cocoaY, w, h);
+}
+
 static void mk_post_escape_key(void) {
     CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x35, true);
     CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x35, false);
     if (down != NULL) {
         CGEventSetFlags(down, 0);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, kMKDndEventTag);
         CGEventPost(kCGHIDEventTap, down);
         CFRelease(down);
     }
     if (up != NULL) {
         CGEventSetFlags(up, 0);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, kMKDndEventTag);
         CGEventPost(kCGHIDEventTap, up);
         CFRelease(up);
     }
@@ -131,6 +163,9 @@ static NSPanel *gCatcherPanel = nil;
 static MKDragCatcherView *gCatcherView = nil;
 static NSPanel *gInitiatorPanel = nil;
 static MKDragInitiatorView *gInitiatorView = nil;
+static NSPanel *gGhostPanel = nil;
+static NSView *gGhostBgView = nil;
+static NSTextField *gGhostText = nil;
 
 static NSImage *mk_render_text_badge(NSString *text) {
     NSString *preview = text ?: @"Text";
@@ -175,7 +210,9 @@ static NSImage *mk_render_text_badge(NSString *text) {
         [gInitiatorPanel setIgnoresMouseEvents:NO];
         [gInitiatorPanel orderOut:nil];
     }
-    goDarwinDnDTargetEnded(operation != NSDragOperationNone ? 1 : 0);
+    char detailBuf[64];
+    snprintf(detailBuf, sizeof(detailBuf), "op=%lu", (unsigned long)operation);
+    goDarwinDnDTargetEnded(operation != NSDragOperationNone ? 1 : 0, detailBuf);
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -244,7 +281,7 @@ static NSImage *mk_render_text_badge(NSString *text) {
         if (gInitiatorPanel != nil) {
             [gInitiatorPanel orderOut:nil];
         }
-        goDarwinDnDTargetEnded(0);
+        goDarwinDnDTargetEnded(0, "empty dragging items");
         return;
     }
 
@@ -270,9 +307,9 @@ static NSImage *mk_render_text_badge(NSString *text) {
 
 @end
 
-static NSPanel *mk_create_overlay_panel(NSView *contentView) {
+static NSPanel *mk_create_overlay_panel(NSView *contentView, CGFloat size) {
     NSWindowStyleMask style = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel;
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 64, 64)
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size, size)
                                                 styleMask:style
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
@@ -291,6 +328,46 @@ static NSPanel *mk_create_overlay_panel(NSView *contentView) {
     return panel;
 }
 
+static void mk_ensure_ghost_on_main(void) {
+    if (gGhostPanel != nil) {
+        return;
+    }
+    NSWindowStyleMask style = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel;
+    gGhostPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 220, 34)
+                                             styleMask:style
+                                               backing:NSBackingStoreBuffered
+                                                 defer:NO];
+    [gGhostPanel setLevel:NSPopUpMenuWindowLevel];
+    [gGhostPanel setOpaque:NO];
+    [gGhostPanel setHasShadow:YES];
+    [gGhostPanel setHidesOnDeactivate:NO];
+    [gGhostPanel setFloatingPanel:YES];
+    [gGhostPanel setIgnoresMouseEvents:YES];
+    [gGhostPanel setBackgroundColor:[NSColor clearColor]];
+    [gGhostPanel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                        NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                        NSWindowCollectionBehaviorTransient)];
+
+    gGhostBgView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 220, 34)];
+    [gGhostBgView setWantsLayer:YES];
+    gGhostBgView.layer.backgroundColor = [[NSColor colorWithWhite:0.10 alpha:0.88] CGColor];
+    gGhostBgView.layer.cornerRadius = 10.0;
+    gGhostBgView.layer.borderWidth = 1.0;
+    gGhostBgView.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.22] CGColor];
+
+    gGhostText = [[NSTextField alloc] initWithFrame:NSMakeRect(12, 8, 196, 18)];
+    [gGhostText setEditable:NO];
+    [gGhostText setSelectable:NO];
+    [gGhostText setBordered:NO];
+    [gGhostText setDrawsBackground:NO];
+    [gGhostText setTextColor:[NSColor whiteColor]];
+    [gGhostText setFont:[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium]];
+    [[gGhostText cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+    [gGhostBgView addSubview:gGhostText];
+
+    [gGhostPanel setContentView:gGhostBgView];
+}
+
 static void mk_ensure_panels_on_main(void) {
     if (gCatcherPanel == nil) {
         gCatcherView = [[MKDragCatcherView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
@@ -300,12 +377,13 @@ static void mk_ensure_panels_on_main(void) {
             NSPasteboardTypeTIFF,
             NSPasteboardTypeString
         ]];
-        gCatcherPanel = mk_create_overlay_panel(gCatcherView);
+        gCatcherPanel = mk_create_overlay_panel(gCatcherView, 64.0);
     }
     if (gInitiatorPanel == nil) {
-        gInitiatorView = [[MKDragInitiatorView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
-        gInitiatorPanel = mk_create_overlay_panel(gInitiatorView);
+        gInitiatorView = [[MKDragInitiatorView alloc] initWithFrame:NSMakeRect(0, 0, kMKInitiatorSize, kMKInitiatorSize)];
+        gInitiatorPanel = mk_create_overlay_panel(gInitiatorView, kMKInitiatorSize);
     }
+    mk_ensure_ghost_on_main();
 }
 
 void mk_dnd_init(void) {
@@ -381,16 +459,24 @@ int mk_dnd_begin_target(double cgX, double cgY, int kind, const char *filesNewli
         gInitiatorView.sessionActive = NO;
 
         [gInitiatorPanel setIgnoresMouseEvents:NO];
-        [gInitiatorPanel setFrame:mk_panel_rect_for_cg_point(cgX, cgY, 64.0) display:NO];
+        [gInitiatorPanel setFrame:mk_panel_rect_for_cg_point(cgX, cgY, kMKInitiatorSize) display:NO];
         [gInitiatorPanel orderFrontRegardless];
 
-        // 稍等 WindowServer 完成面板呈现，随后在面板中心注入合成左键按下触发 mouseDown -> beginDraggingSession。
+        // 稍等 WindowServer 完成面板呈现，重新读取实时光标位置并居中面板后再注入合成左键按下。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (gInitiatorView.generation != gen || !gInitiatorView.awaitingMouseDown) {
                 return;
             }
-            CGPoint pt = CGPointMake(cgX, cgY);
-            CGEventRef downEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+            CGPoint livePt = CGPointMake(cgX, cgY);
+            CGEventRef posEv = CGEventCreate(NULL);
+            if (posEv != NULL) {
+                livePt = CGEventGetLocation(posEv);
+                CFRelease(posEv);
+            }
+            [gInitiatorPanel setFrame:mk_panel_rect_for_cg_point(livePt.x, livePt.y, kMKInitiatorSize) display:NO];
+            [gInitiatorPanel orderFrontRegardless];
+
+            CGEventRef downEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, livePt, kCGMouseButtonLeft);
             if (downEv != NULL) {
                 CGEventSetIntegerValueField(downEv, kCGEventSourceUserData, kMKDndEventTag);
                 CGEventSetIntegerValueField(downEv, kCGMouseEventClickState, 1);
@@ -405,7 +491,7 @@ int mk_dnd_begin_target(double cgX, double cgY, int kind, const char *filesNewli
                 gInitiatorView.awaitingMouseDown = NO;
                 [gInitiatorPanel setIgnoresMouseEvents:NO];
                 [gInitiatorPanel orderOut:nil];
-                goDarwinDnDTargetEnded(0);
+                goDarwinDnDTargetEnded(0, "watchdog timeout: mouseDown not received");
             }
         });
     });
@@ -425,6 +511,155 @@ void mk_dnd_cancel_target(void) {
     });
 }
 
+void mk_dnd_ghost_show(double cgX, double cgY, const char *labelUTF8) {
+    NSString *labelCopy = nil;
+    if (labelUTF8 != NULL) {
+        NSString *s = [NSString stringWithUTF8String:labelUTF8];
+        if (s != nil) {
+            labelCopy = [s retain];
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        mk_ensure_ghost_on_main();
+        NSString *text = labelCopy ?: @"";
+        [gGhostText setStringValue:text];
+        NSDictionary *attrs = @{ NSFontAttributeName: [gGhostText font] };
+        NSSize sz = [text sizeWithAttributes:attrs];
+        CGFloat w = ceil(sz.width) + 28.0;
+        if (w < 150.0) w = 150.0;
+        if (w > 340.0) w = 340.0;
+        CGFloat h = 34.0;
+        [gGhostBgView setFrame:NSMakeRect(0, 0, w, h)];
+        [gGhostText setFrame:NSMakeRect(12, 8, w - 24.0, 18)];
+        [gGhostPanel setFrame:mk_ghost_rect_for_cg_point(cgX, cgY, w, h) display:YES];
+        [gGhostPanel orderFrontRegardless];
+        if (labelCopy != nil) {
+            [labelCopy release];
+        }
+    });
+}
+
+void mk_dnd_ghost_move(double cgX, double cgY) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gGhostPanel != nil && [gGhostPanel isVisible]) {
+            NSRect cur = [gGhostPanel frame];
+            [gGhostPanel setFrame:mk_ghost_rect_for_cg_point(cgX, cgY, cur.size.width, cur.size.height) display:NO];
+        }
+    });
+}
+
+void mk_dnd_ghost_hide(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gGhostPanel != nil) {
+            [gGhostPanel orderOut:nil];
+        }
+    });
+}
+
+static void mk_dnd_activate_window_at(double x, double y) {
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (list == NULL) return;
+        CGPoint pt = CGPointMake(x, y);
+        pid_t frontPid = 0;
+        NSRunningApplication *frontApp = [NSWorkspace sharedWorkspace].frontmostApplication;
+        if (frontApp != nil) {
+            frontPid = frontApp.processIdentifier;
+        }
+        CFIndex count = CFArrayGetCount(list);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (NSDictionary *)CFArrayGetValueAtIndex(list, i);
+            if (info == nil) continue;
+            NSNumber *alphaNum = info[(id)kCGWindowAlpha];
+            if (alphaNum != nil && alphaNum.doubleValue <= 0.01) continue;
+            NSDictionary *boundsDict = info[(id)kCGWindowBounds];
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)boundsDict, &bounds)) continue;
+            if (bounds.size.width < 2.0 || bounds.size.height < 2.0 || !CGRectContainsPoint(bounds, pt)) continue;
+            NSInteger layer = [info[(id)kCGWindowLayer] integerValue];
+            if (layer > 0) break;
+            if (layer < 0) continue;
+            pid_t pid = (pid_t)[info[(id)kCGWindowOwnerPID] intValue];
+            if (pid > 0 && pid != frontPid) {
+                AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+                if (appElem != NULL) {
+                    AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute, kCFBooleanTrue);
+                    CFRelease(appElem);
+                }
+                NSRunningApplication *target = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if (target != nil && !target.active) {
+                    [target activateWithOptions:0];
+                }
+            }
+            break;
+        }
+        CFRelease(list);
+    }
+}
+
+void mk_dnd_drop_paste_at(double cgX, double cgY) {
+    mk_dnd_ghost_hide();
+    mk_dnd_activate_window_at(cgX, cgY);
+
+    CGPoint pt = CGPointMake(cgX, cgY);
+    CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+    CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+    if (down != NULL) {
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+    }
+    if (up != NULL) {
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    }
+
+    usleep(100000);
+
+    // 规范发送 Command FlagsChanged -> V Down/Up -> Command FlagsChanged(0)，兼容 Finder/微信/Electron。
+    CGEventRef cmdDown = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x37, false);
+    if (cmdDown != NULL) {
+        CGEventSetType(cmdDown, kCGEventFlagsChanged);
+        CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(cmdDown, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventPost(kCGHIDEventTap, cmdDown);
+        CFRelease(cmdDown);
+    }
+    usleep(10000);
+
+    CGEventRef vDown = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x09, true);
+    CGEventRef vUp = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x09, false);
+    if (vDown != NULL) {
+        CGEventSetFlags(vDown, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(vDown, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventPost(kCGHIDEventTap, vDown);
+        CFRelease(vDown);
+    }
+    usleep(10000);
+    if (vUp != NULL) {
+        CGEventSetFlags(vUp, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(vUp, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventPost(kCGHIDEventTap, vUp);
+        CFRelease(vUp);
+    }
+    usleep(10000);
+
+    CGEventRef cmdUp = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x37, false);
+    if (cmdUp != NULL) {
+        CGEventSetType(cmdUp, kCGEventFlagsChanged);
+        CGEventSetFlags(cmdUp, 0);
+        CGEventSetIntegerValueField(cmdUp, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventPost(kCGHIDEventTap, cmdUp);
+        CFRelease(cmdUp);
+    }
+}
+
 void mk_dnd_shutdown(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gCatcherPanel != nil) {
@@ -432,6 +667,9 @@ void mk_dnd_shutdown(void) {
         }
         if (gInitiatorPanel != nil) {
             [gInitiatorPanel orderOut:nil];
+        }
+        if (gGhostPanel != nil) {
+            [gGhostPanel orderOut:nil];
         }
     });
 }
