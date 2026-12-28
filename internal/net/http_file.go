@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -282,6 +283,20 @@ func (fs *FileServer) streamDirectoryTar(ctx context.Context, w http.ResponseWri
 	_ = pr.Close()
 }
 
+// lanHTTPClient 专用于局域网点对点直连，显式禁用 Proxy（避免受 HTTP_PROXY/Clash 等代理劫持导致 502）。
+var lanHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	},
+}
+
 // DownloadFile pulls a lazy-transferred file or tar-streamed directory from the peer's HTTP service into destDir.
 func DownloadFile(ctx context.Context, meta proto.FileMeta, destDir string) (string, error) {
 	if destDir == "" {
@@ -297,13 +312,13 @@ func DownloadFile(ctx context.Context, meta proto.FileMeta, destDir string) (str
 	}
 	req.Header.Set("X-MiniKVM-Token", meta.Token)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := lanHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download %s failed: status %d", meta.Name, resp.StatusCode)
+		return "", fmt.Errorf("download %s (%s) failed: status %d", meta.Name, meta.DownloadURL, resp.StatusCode)
 	}
 
 	safeName := sanitizeFileName(meta.Name)

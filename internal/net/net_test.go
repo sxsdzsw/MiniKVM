@@ -153,3 +153,42 @@ func TestDirectoryTarStreamDownloadAndZipSlipGuard(t *testing.T) {
 		t.Fatalf("expected path traversal tar to be rejected")
 	}
 }
+
+func TestDownloadFileBypassesHTTPProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srcFile := filepath.Join(t.TempDir(), "proxy_bypass.txt")
+	if err := os.WriteFile(srcFile, []byte("direct-lan-ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	fs := NewFileServer(addr, addr, 100)
+	go func() {
+		_ = fs.Serve(ctx)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	metas, err := fs.RegisterFiles([]string{srcFile})
+	if err != nil || len(metas) != 1 {
+		t.Fatalf("RegisterFiles failed: %v", err)
+	}
+	gotPath, err := DownloadFile(ctx, metas[0], t.TempDir())
+	if err != nil {
+		t.Fatalf("DownloadFile should bypass HTTP_PROXY, got error: %v", err)
+	}
+	got, err := os.ReadFile(gotPath)
+	if err != nil || string(got) != "direct-lan-ok" {
+		t.Fatalf("content mismatch: %q err=%v", string(got), err)
+	}
+}
