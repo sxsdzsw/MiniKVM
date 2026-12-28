@@ -763,7 +763,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 		ctx, dndBe, ev, payload, cx, cy,
 		isLeftDown, injector.CurrentCursorPos, writeClip, sendEnd,
 		func(stillActive func() bool) {
-			time.AfterFunc(25*time.Millisecond, func() {
+			time.AfterFunc(45*time.Millisecond, func() {
 				if stillActive() && !dragReleasedFlag.Load() {
 					injector.SetDragButtonActive(true)
 				}

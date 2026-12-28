@@ -248,10 +248,11 @@ type ClientInjector struct {
 	savedX           float64
 	savedY           float64
 	hasSavedPos      bool
-	onReturnEdge       func(normY float64)
-	onDragReturnEdge   func(normY, screenX, screenY float64)
-	dragProbeUntil     time.Time
-	suppressReturnEdge bool
+	onReturnEdge        func(normY float64)
+	onDragReturnEdge    func(normY, screenX, screenY float64)
+	dragProbeUntil      time.Time
+	suppressReturnEdge  bool
+	suppressReturnUntil time.Time
 }
 
 func NewClientInjector() *ClientInjector {
@@ -280,10 +281,15 @@ func (c *ClientInjector) SetOnDragReturnEdge(fn func(normY, screenX, screenY flo
 	c.mu.Unlock()
 }
 
-// SetSuppressReturnEdge 在接收跨屏拖放期间抑制空手回边弹回，避免下载或跟手气泡期间焦点被误切回主控端。
+// SetSuppressReturnEdge 在接收跨屏拖放期间抑制空手回边弹回，自带 35s 硬上限，绝不永久困死鼠标。
 func (c *ClientInjector) SetSuppressReturnEdge(suppress bool) {
 	c.mu.Lock()
 	c.suppressReturnEdge = suppress
+	if suppress {
+		c.suppressReturnUntil = time.Now().Add(35 * time.Second)
+	} else {
+		c.suppressReturnUntil = time.Time{}
+	}
 	c.mu.Unlock()
 }
 
@@ -330,6 +336,8 @@ func (c *ClientInjector) LeaveForDragHandoff() {
 	c.activeModFlags = 0
 	c.returnEdge = 0
 	c.hasCurPos = false
+	c.suppressReturnEdge = false
+	c.suppressReturnUntil = time.Time{}
 	c.mu.Unlock()
 
 	releaseAllInputs(held, 1, hideX, hideY)
@@ -407,6 +415,8 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 		c.returnEdge = 0
 	}
 	c.returnBlockedUntil = time.Now().Add(200 * time.Millisecond)
+	c.suppressReturnEdge = false
+	c.suppressReturnUntil = time.Time{}
 	hasSaved := c.hasSavedPos
 	sx, sy := c.savedX, c.savedY
 	c.mu.Unlock()
@@ -486,6 +496,8 @@ func (c *ClientInjector) OnFocusLeave() {
 	c.activeModFlags = 0
 	c.returnEdge = 0
 	c.hasCurPos = false
+	c.suppressReturnEdge = false
+	c.suppressReturnUntil = time.Time{}
 	c.mu.Unlock()
 
 	// 离开 Mac 屏幕时无条件释放所有修饰键、普通键和鼠标按键。
@@ -551,6 +563,10 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 	evNum := c.activeEventNum
 	modFlags := c.activeModFlags
 	retEdge := c.returnEdge
+	if c.suppressReturnEdge && !c.suppressReturnUntil.IsZero() && now.After(c.suppressReturnUntil) {
+		c.suppressReturnEdge = false
+		c.suppressReturnUntil = time.Time{}
+	}
 	allowRet := retEdge != 0 && !c.suppressReturnEdge && now.After(c.returnBlockedUntil)
 	cb := c.onReturnEdge
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync/atomic"
+	"time"
 
 	"minikvm/internal/clip"
 	"minikvm/internal/dnd"
@@ -144,6 +145,13 @@ func (a *miniKVMApp) startClientCore(masterIP string) error {
 				if err := json.Unmarshal(payload, &ev); err == nil {
 					if ev.Button == proto.MouseLeft && !ev.Down {
 						dragReleasedFlag.Store(true)
+						// 保险兜底：物理松手后若底层原生拖拽异常未回调结束，800ms 后自动解除回边锁定，绝不把鼠标困在副机。
+						time.AfterFunc(800*time.Millisecond, func() {
+							if dragReleasedFlag.Load() {
+								injector.SetDragButtonActive(false)
+								injector.SetSuppressReturnEdge(false)
+							}
+						})
 					}
 					injector.MouseButton(ev)
 				}
