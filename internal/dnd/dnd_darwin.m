@@ -254,6 +254,18 @@ static NSImage *mk_render_text_badge(NSString *text) {
         [gInitiatorPanel setIgnoresMouseEvents:YES];
     }
     [self beginDraggingSessionWithItems:items event:event source:self];
+
+    // 紧接着微推 2pt LeftMouseDragged，使 macOS 立即浮现拖拽文件图标预览跟随鼠标。
+    CGPoint curPt = CGEventGetLocation([event CGEvent]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        CGPoint moved = CGPointMake(curPt.x + 2.0, curPt.y);
+        CGEventRef dragEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, moved, kCGMouseButtonLeft);
+        if (dragEv != NULL) {
+            CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, kMKDndEventTag);
+            CGEventPost(kCGHIDEventTap, dragEv);
+            CFRelease(dragEv);
+        }
+    });
 }
 
 @end
@@ -310,9 +322,11 @@ void mk_dnd_probe_show(double cgX, double cgY) {
         [gCatcherPanel setFrame:mk_panel_rect_for_cg_point(cgX, cgY, 64.0) display:NO];
         [gCatcherPanel orderFrontRegardless];
 
-        // 轻推 1pt LeftMouseDragged 触发 WindowServer 立即对 Catcher 进行拖拽命中测试。
+        // 轻推 2pt LeftMouseDragged（向屏内偏移再推回）触发 WindowServer 立即对 Catcher 进行拖拽命中测试。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            CGPoint pt = CGPointMake(cgX, cgY);
+            CGRect mainB = CGDisplayBounds(CGMainDisplayID());
+            double nudgeX = (cgX >= mainB.origin.x + mainB.size.width - 10.0) ? (cgX - 2.0) : (cgX + 2.0);
+            CGPoint pt = CGPointMake(nudgeX, cgY);
             CGEventRef dragEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft);
             if (dragEv != NULL) {
                 CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, kMKDndEventTag);

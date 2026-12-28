@@ -45,10 +45,11 @@ type MasterCallbacks struct {
 }
 
 type MasterHook struct {
-	cb            MasterCallbacks
-	remoteActive  atomic.Bool
-	switchDelayMs atomic.Int64
-	ctrlAsCmd     atomic.Bool
+	cb               MasterCallbacks
+	remoteActive     atomic.Bool
+	physicalLeftDown atomic.Bool
+	switchDelayMs    atomic.Int64
+	ctrlAsCmd        atomic.Bool
 
 	mu                 sync.Mutex
 	lastFlags          uint64
@@ -170,6 +171,9 @@ func (h *MasterHook) WarpToEdgePos(edge string, normY float64) (float64, float64
 }
 
 func (h *MasterHook) IsLocalLeftButtonDown() bool {
+	if h.physicalLeftDown.Load() {
+		return true
+	}
 	return C.mk_master_is_left_down() != 0
 }
 
@@ -224,6 +228,11 @@ func goDarwinMasterEvent(
 	darwinMasterMu.Unlock()
 	if h == nil {
 		return 0
+	}
+
+	// 无论处于本机还是远端，始终忠实记录物理鼠标左键的真实按压状态。
+	if evType == 2 && button == 1 {
+		h.physicalLeftDown.Store(down != 0)
 	}
 
 	mods := cgFlagsToProtoMods(uint64(flags))

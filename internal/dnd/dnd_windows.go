@@ -93,6 +93,8 @@ var (
 	procPostQuitMessageDnd     = user32Dnd.NewProc("PostQuitMessage")
 	procSetWindowPosDnd        = user32Dnd.NewProc("SetWindowPos")
 	procShowWindowDnd          = user32Dnd.NewProc("ShowWindow")
+	procUpdateWindowDnd        = user32Dnd.NewProc("UpdateWindow")
+	procGetSystemMetricsDnd    = user32Dnd.NewProc("GetSystemMetrics")
 	procSetLayeredWinAttrDnd   = user32Dnd.NewProc("SetLayeredWindowAttributes")
 	procSetCursorPosDnd        = user32Dnd.NewProc("SetCursorPos")
 	procSendInputDnd           = user32Dnd.NewProc("SendInput")
@@ -1006,8 +1008,9 @@ func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		b.targetOnEnd = nil
 		b.mu.Unlock()
 
-		// Hide initiator immediately so it never blocks target apps under the cursor.
-		procShowWindowDnd.Call(hwnd, swHideDnd)
+		// 将发起窗移至屏幕外 1x1 保持有效但不遮挡目标文件夹，等 DoDragDrop 结束后再隐藏。
+		offscreen := int32(-32000)
+		procSetWindowPosDnd.Call(hwnd, 0, uintptr(offscreen), uintptr(offscreen), 1, 1, swpNoActivateDnd|0x0004)
 
 		var pDataObj uintptr
 		var needRelease bool
@@ -1021,6 +1024,15 @@ func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 			pDataObj = prepareStaticDataObject(payload)
 		}
 
+		// 轻推 1px 鼠标位移，让 Windows DoDragDrop 立刻渲染拖拽图标与「+ 复制」提示。
+		time.AfterFunc(25*time.Millisecond, func() {
+			var mv dndMouseInput
+			mv.Type = inputMouseDnd
+			mv.Mi.Dx = 1
+			mv.Mi.DwFlags = mouseMoveDnd
+			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
+		})
+
 		b.targetCancel.Store(false)
 		var effect uint32
 		hr, _, _ := procDoDragDrop.Call(
@@ -1029,6 +1041,7 @@ func initiatorWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 			uintptr(dropEffectCopy),
 			uintptr(unsafe.Pointer(&effect)),
 		)
+		procShowWindowDnd.Call(hwnd, swHideDnd)
 		if needRelease {
 			releaseCOMObject(pDataObj)
 		}
@@ -1075,14 +1088,31 @@ func (b *windowsBackend) ProbeCapture(x, y float64, timeout time.Duration) (Payl
 		if hwnd == 0 {
 			return
 		}
-		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(ix-32), uintptr(iy-32), 64, 64, swpNoActivateDnd|swpShowWindowDnd)
+		// 贴齐虚拟屏幕边界，并向屏幕内侧微移 2px，避免最左/最右边缘移动被边界裁剪而无法触发 DragEnter。
+		vLeft, _, _ := procGetSystemMetricsDnd.Call(76)  // SM_XVIRTUALSCREEN
+		vWidth, _, _ := procGetSystemMetricsDnd.Call(78) // SM_CXVIRTUALSCREEN
+		vRight := int32(vLeft) + int32(vWidth) - 1
+		winX := ix - 32
+		nudgeDX := int32(2)
+		if ix >= vRight-8 {
+			winX = vRight - 63
+			nudgeDX = -2
+		} else if ix <= int32(vLeft)+8 {
+			winX = int32(vLeft)
+			nudgeDX = 2
+		}
+		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(winX), uintptr(iy-32), 64, 64, swpNoActivateDnd|swpShowWindowDnd)
 		procShowWindowDnd.Call(hwnd, swShowNADnd)
-		// 轻推 1px 触发 Windows OLE 立即回调 IDropTarget::DragEnter。
-		var mv dndMouseInput
-		mv.Type = inputMouseDnd
-		mv.Mi.Dx = 1
-		mv.Mi.DwFlags = mouseMoveDnd
-		procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
+		procUpdateWindowDnd.Call(hwnd)
+
+		// 延迟 12ms 待窗口置顶命中生效后，向屏内微移 2px 触发 Windows OLE 立即回调 IDropTarget::DragEnter。
+		time.AfterFunc(12*time.Millisecond, func() {
+			var mv dndMouseInput
+			mv.Type = inputMouseDnd
+			mv.Mi.Dx = nudgeDX
+			mv.Mi.DwFlags = mouseMoveDnd
+			procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
+		})
 	})
 
 	timer := time.NewTimer(timeout)
@@ -1165,12 +1195,7 @@ func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fu
 		procSetCursorPosDnd.Call(uintptr(ix), uintptr(iy))
 		procSetWindowPosDnd.Call(hwnd, hwndTopMostDnd, uintptr(ix-32), uintptr(iy-32), 64, 64, swpNoActivateDnd|swpShowWindowDnd)
 		procShowWindowDnd.Call(hwnd, swShowNADnd)
-
-		// 注入合成左键按下命中 Initiator 窗口，触发 WM_LBUTTONDOWN -> DoDragDrop。
-		var down dndMouseInput
-		down.Type = inputMouseDnd
-		down.Mi.DwFlags = mouseLeftDownDnd
-		procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
+		procUpdateWindowDnd.Call(hwnd)
 	})
 	if !ok {
 		b.mu.Lock()
@@ -1179,6 +1204,21 @@ func (b *windowsBackend) BeginTargetDrag(x, y float64, payload Payload, onEnd fu
 		b.mu.Unlock()
 		return errors.New("Windows DnD STA loop not running")
 	}
+
+	// 延迟 20ms 确保 DWM 已刷新透明发起窗命中区域，再注入合成左键按下触发 WM_LBUTTONDOWN -> DoDragDrop。
+	time.AfterFunc(20*time.Millisecond, func() {
+		b.mu.Lock()
+		active := b.targetGen == gen && b.awaitingLDown
+		b.mu.Unlock()
+		if !active {
+			return
+		}
+		procSetCursorPosDnd.Call(uintptr(ix), uintptr(iy))
+		var down dndMouseInput
+		down.Type = inputMouseDnd
+		down.Mi.DwFlags = mouseLeftDownDnd
+		procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&down)), unsafe.Sizeof(down))
+	})
 
 	// 600ms 看门狗：若未命中 Initiator，立即清理窗口并回调失败，绝不残留透明遮罩。
 	time.AfterFunc(600*time.Millisecond, func() {

@@ -293,6 +293,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 		}
 	}
 
+	a.addLog("已在本机发起原生拖拽，请继续移动鼠标到目标文件夹/应用并松手投放 (%s)", describeDragEvent(ev))
 	err = dndBe.BeginTargetDrag(entryX, entryY, payload, func(completed bool) {
 		if completed {
 			a.addLog("跨屏拖放投放完成 ✓ (%s)", describeDragEvent(ev))
@@ -402,7 +403,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 	}
 
 	cx, cy := injector.CurrentCursorPos()
-	injector.SetDragButtonActive(true)
+	a.addLog("已在本机发起原生拖拽，请继续移动鼠标到目标文件夹/应用并松手投放 (%s)", describeDragEvent(ev))
 	err = dndBe.BeginTargetDrag(cx, cy, payload, func(completed bool) {
 		injector.SetDragButtonActive(false)
 		if completed {
@@ -418,7 +419,14 @@ func (a *miniKVMApp) handleClientDragEnter(
 		_ = writeDragFallbackClipboard(cm, payload)
 		a.addLog("发起原生拖拽失败 (%v)，已放入剪贴板可直接粘贴", err)
 		_ = tcpClient.SendJSONAsync(proto.PacketDragEnd, proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: err.Error()})
+		return
 	}
+	// 等 Initiator 完成合成左键按下（25ms）后再开启 Client 拖拽移动态，避免提前发出的 Dragged 事件竞态。
+	time.AfterFunc(30*time.Millisecond, func() {
+		if !dragReleasedFlag.Load() {
+			injector.SetDragButtonActive(true)
+		}
+	})
 }
 
 func sanitizeEdgeForLog(edge string) string {

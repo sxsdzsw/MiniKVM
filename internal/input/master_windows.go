@@ -148,9 +148,10 @@ type MasterHook struct {
 	translator *MXKeysTranslator
 	cb         MasterCallbacks
 
-	remoteActive  atomic.Bool
-	keyProbe      atomic.Bool
-	switchDelayMs atomic.Int64
+	remoteActive     atomic.Bool
+	physicalLeftDown atomic.Bool
+	keyProbe         atomic.Bool
+	switchDelayMs    atomic.Int64
 
 	mu             sync.Mutex
 	mods           WinModState
@@ -410,6 +411,9 @@ func (h *MasterHook) WarpToEdgePos(edge string, normY float64) (float64, float64
 }
 
 func (h *MasterHook) IsLocalLeftButtonDown() bool {
+	if h.physicalLeftDown.Load() {
+		return true
+	}
 	ret, _, _ := procGetAsyncKeyState.Call(0x01) // VK_LBUTTON
 	return (ret & 0x8000) != 0
 }
@@ -684,6 +688,14 @@ func mouseHookProc(nCode int32, wParam uintptr, lParam uintptr) uintptr {
 		return ret
 	}
 
+	// 无论当前处于本机还是远端，始终忠实追踪物理鼠标左键真实按压状态。
+	// 因为 remoteActive 期间 WM_LBUTTONDOWN 会被钩子吞掉，Windows GetAsyncKeyState 会误报未按下。
+	if wParam == wmLButtonDown {
+		h.physicalLeftDown.Store(true)
+	} else if wParam == wmLButtonUp {
+		h.physicalLeftDown.Store(false)
+	}
+
 	if !h.remoteActive.Load() {
 		if wParam == wmMouseMove && (h.cb.OnEdgeHit != nil || h.cb.OnDragEdgeHit != nil) {
 			h.checkEdgeTrigger(info.Pt.X, info.Pt.Y)
@@ -816,7 +828,7 @@ func (h *MasterHook) checkEdgeTrigger(x, y int32) {
 
 	// 按住鼠标左键拖动撞边时，绝不直接切屏（防止把软件窗口拖丢），改为触发跨屏拖拽探测。
 	lBtnState, _, _ := procGetAsyncKeyState.Call(0x01) // VK_LBUTTON
-	if (lBtnState & 0x8000) != 0 {
+	if h.physicalLeftDown.Load() || (lBtnState&0x8000) != 0 {
 		h.cancelEdgeTimerLocked()
 		if h.cb.OnDragEdgeHit != nil && now.After(h.dragProbeUntil) {
 			h.dragProbeUntil = now.Add(400 * time.Millisecond)
