@@ -58,15 +58,19 @@ type winMouseInput struct {
 	Type uint32
 	_    uint32
 	Mi   mouseInput
-	_    [8]byte
 }
 
 type winKeybdInput struct {
 	Type uint32
 	_    uint32
 	Ki   keybdInput
-	_    [16]byte
+	_    [8]byte
 }
+
+var (
+	_ [40]byte = [unsafe.Sizeof(winMouseInput{})]byte{}
+	_ [40]byte = [unsafe.Sizeof(winKeybdInput{})]byte{}
+)
 
 const (
 	// 连续移动期间直接信任本地虚拟坐标；仅在静默超过该时间后重新同步一次系统坐标。

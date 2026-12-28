@@ -256,6 +256,7 @@ type dndGUIThreadInfo struct {
 	RcCaret       dndRect
 }
 
+// Win64 INPUT (MOUSEINPUT): Type(4)+pad(4)+Mi(32) = 40 bytes exact.
 type dndMouseInput struct {
 	Type uint32
 	_    uint32
@@ -267,9 +268,9 @@ type dndMouseInput struct {
 		Time        uint32
 		DwExtraInfo uintptr
 	}
-	_ [8]byte
 }
 
+// Win64 INPUT (KEYBDINPUT): Type(4)+pad(4)+Ki(24)+pad(8) = 40 bytes exact.
 type dndKeybdInput struct {
 	Type uint32
 	_    uint32
@@ -280,8 +281,14 @@ type dndKeybdInput struct {
 		Time        uint32
 		DwExtraInfo uintptr
 	}
-	_ [16]byte
+	_ [8]byte
 }
+
+// 编译期锁死 Win64 SendInput INPUT 结构体严格等于 40 字节（否则 SendInput 直接返回 ERROR_INVALID_PARAMETER）。
+var (
+	_ [40]byte = [unsafe.Sizeof(dndMouseInput{})]byte{}
+	_ [40]byte = [unsafe.Sizeof(dndKeybdInput{})]byte{}
+)
 
 // ───────────── COM Singleton VTables (pinned at package level, never moved by Go GC) ─────────────
 
@@ -1140,12 +1147,13 @@ func sendInjectedMouseMove(dx, dy int32) {
 	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&mv)), unsafe.Sizeof(mv))
 }
 
-func sendInjectedMouseBtn(flag uint32) {
+func sendInjectedMouseBtn(flag uint32) bool {
 	var in dndMouseInput
 	in.Type = inputMouseDnd
 	in.Mi.DwFlags = flag
 	in.Mi.DwExtraInfo = miniKVMInjectedTagDnd
-	procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	ret, _, _ := procSendInputDnd.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	return ret != 0
 }
 
 func sendInjectedLeftDownUpPair() {
@@ -1479,8 +1487,9 @@ func (b *windowsBackend) BeginTargetDrag(_, _ float64, payload Payload, onEnd fu
 					if !canceled && !released && !syncedLDown.Load() {
 						if threadHasMouseCapture(staTid) {
 							if !isKernelLeftButtonDown() {
-								sendInjectedMouseBtn(mouseLeftDownDnd)
-								syncedLDown.Store(true)
+								if sendInjectedMouseBtn(mouseLeftDownDnd) {
+									syncedLDown.Store(true)
+								}
 							}
 							if !nudged {
 								sendInjectedMouseMove(1, 0)

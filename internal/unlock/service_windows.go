@@ -144,7 +144,6 @@ type winMouseInputU struct {
 		Time        uint32
 		DwExtraInfo uintptr
 	}
-	_ [8]byte
 }
 
 type winKeybdInputU struct {
@@ -157,8 +156,13 @@ type winKeybdInputU struct {
 		Time        uint32
 		DwExtraInfo uintptr
 	}
-	_ [16]byte
+	_ [8]byte
 }
+
+var (
+	_ [40]byte = [unsafe.Sizeof(winMouseInputU{})]byte{}
+	_ [40]byte = [unsafe.Sizeof(winKeybdInputU{})]byte{}
+)
 
 var (
 	svcMu         sync.Mutex

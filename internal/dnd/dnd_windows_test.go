@@ -50,6 +50,18 @@ func TestWindowsCOMStructLayouts(t *testing.T) {
 	if got := unsafe.Offsetof(dndGUIThreadInfo{}.HwndCapture); got != 24 {
 		t.Fatalf("GUITHREADINFO.HwndCapture offset=%d want 24", got)
 	}
+	if got := unsafe.Sizeof(dndMouseInput{}); got != 40 {
+		t.Fatalf("INPUT(mouse) size=%d want 40", got)
+	}
+	if got := unsafe.Offsetof(dndMouseInput{}.Mi); got != 8 {
+		t.Fatalf("INPUT.Mi offset=%d want 8", got)
+	}
+	if got := unsafe.Sizeof(dndKeybdInput{}); got != 40 {
+		t.Fatalf("INPUT(keybd) size=%d want 40", got)
+	}
+	if got := unsafe.Offsetof(dndKeybdInput{}.Ki); got != 8 {
+		t.Fatalf("INPUT.Ki offset=%d want 8", got)
+	}
 }
 
 func TestDSQueryContinueDragPhysicalLeftDown(t *testing.T) {
