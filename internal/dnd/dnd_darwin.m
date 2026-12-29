@@ -690,9 +690,12 @@ void mk_dnd_drop_paste_at(double cgX, double cgY) {
     }
 }
 
-// 返回光标 (cgX, cgY) 下方的窗口类型（排除本进程浮标窗和桌面背景）：
-// 0 = 落在桌面空白处；1 = 落在 Finder 普通窗口上；2 = 落在其他应用窗口上。
-int mk_dnd_window_role_at(double cgX, double cgY) {
+// 检测光标 (cgX, cgY) 下方的窗口角色（排除本进程浮标窗与桌面背景）：
+// 0 = 落在桌面空白处；1 = 落在 Finder 普通窗口上；2 = 落在其他应用窗口（如微信/钉钉）上。
+// 同时输出命中的窗口唯一 ID (CGWindowNumber) 与应用名，用于大文件传完时核验是否仍是同一窗口。
+int mk_dnd_inspect_window_at(double cgX, double cgY, uint64_t *outWinID, char *outAppName, int outAppCap) {
+    if (outWinID != NULL) *outWinID = 0;
+    if (outAppName != NULL && outAppCap > 0) outAppName[0] = '\0';
     @autoreleasepool {
         CFArrayRef list = CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -717,6 +720,19 @@ int mk_dnd_window_role_at(double cgX, double cgY) {
             if (boundsDict == nil || !CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)boundsDict, &bounds)) continue;
             if (bounds.size.width < 2.0 || bounds.size.height < 2.0 || !CGRectContainsPoint(bounds, pt)) continue;
 
+            if (outWinID != NULL) {
+                NSNumber *num = info[(id)kCGWindowNumber];
+                if (num != nil) *outWinID = (uint64_t)[num unsignedLongLongValue];
+            }
+            NSString *ownerName = info[(id)kCGWindowOwnerName];
+            if (outAppName != NULL && outAppCap > 1 && ownerName != nil) {
+                const char *u = [ownerName UTF8String];
+                if (u != NULL) {
+                    strncpy(outAppName, u, (size_t)(outAppCap - 1));
+                    outAppName[outAppCap - 1] = '\0';
+                }
+            }
+
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
             NSString *bid = app ? app.bundleIdentifier : nil;
             if (bid != nil && [bid isEqualToString:@"com.apple.finder"]) {
@@ -728,6 +744,42 @@ int mk_dnd_window_role_at(double cgX, double cgY) {
         }
         CFRelease(list);
         return role;
+    }
+}
+
+// 进程内直接通过 NSAppleScript 读取所有访达窗口坐标与目录路径，归属本 App 以正常触发系统自动化授权。
+char* mk_dnd_query_finder_windows(void) {
+    @autoreleasepool {
+        NSString *src =
+            @"tell application \"Finder\"\n"
+            @"set out to \"\"\n"
+            @"set n to count of Finder windows\n"
+            @"repeat with i from 1 to n\n"
+            @"  try\n"
+            @"    set w to Finder window i\n"
+            @"    set b to bounds of w\n"
+            @"    set p to POSIX path of ((target of w) as alias)\n"
+            @"    set out to out & (item 1 of b) & \",\" & (item 2 of b) & \",\" & (item 3 of b) & \",\" & (item 4 of b) & \"|\" & p & linefeed\n"
+            @"  end try\n"
+            @"end repeat\n"
+            @"return out\n"
+            @"end tell";
+        NSAppleScript *sc = [[NSAppleScript alloc] initWithSource:src];
+        if (sc == nil) {
+            return NULL;
+        }
+        NSDictionary *errInfo = nil;
+        NSAppleEventDescriptor *desc = [sc executeAndReturnError:&errInfo];
+        NSString *val = (desc != nil) ? [desc stringValue] : nil;
+        char *result = NULL;
+        if (val != nil && [val length] > 0) {
+            const char *utf8 = [val UTF8String];
+            if (utf8 != NULL) {
+                result = strdup(utf8);
+            }
+        }
+        [sc release];
+        return result;
     }
 }
 

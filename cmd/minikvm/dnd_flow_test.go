@@ -542,11 +542,11 @@ func TestMaterializeEarlyReleaseIntoDropDirAutoDelivers(t *testing.T) {
 				time.Sleep(160 * time.Millisecond)
 				return dnd.Payload{Kind: proto.ClipKindFiles, Files: []string{srcFolder}}, false, nil
 			},
-			func(x, y float64) (string, bool) {
+			func(x, y float64) dnd.DropTarget {
 				if x == 520 && y == 380 {
-					return destDir, true
+					return dnd.DropTarget{Dir: destDir, AppName: "桌面"}
 				}
-				return "", false
+				return dnd.DropTarget{}
 			},
 			func() { earlyReleased.Store(true) },
 			func(dnd.Payload) error { return nil },
@@ -589,5 +589,136 @@ func TestMaterializeEarlyReleaseIntoDropDirAutoDelivers(t *testing.T) {
 	last := mockBe.progressLog[len(mockBe.progressLog)-1]
 	if last.pct != 100 || last.state != 1 {
 		t.Fatalf("expected final progress 100%% state=1(done), got %+v", last)
+	}
+}
+
+func TestMaterializeEarlyReleaseIntoChatWindowAutoPastes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	mockBe := &mockDnDBackend{}
+	ev := proto.DragEnterEvent{
+		DragID:    "drag-chat-1",
+		Kind:      proto.ClipKindFiles,
+		Files:     []proto.FileMeta{{Name: "莱家项目KOC资源.pptx", Size: 158 * 1024 * 1024}},
+		TotalSize: 158 * 1024 * 1024,
+	}
+
+	var leftDown atomic.Bool
+	leftDown.Store(true)
+	var clipWritten atomic.Bool
+	var endEv proto.DragEndEvent
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		_, _, _, _, handled, err := materializeWithTracking(
+			ctx, mockBe, ev, 100, 100, false,
+			func() bool { return leftDown.Load() },
+			func() (float64, float64) { return 880, 620 },
+			func(_ context.Context, _ proto.DragEnterEvent, onProg func(int64)) (dnd.Payload, bool, error) {
+				time.Sleep(80 * time.Millisecond)
+				if onProg != nil {
+					onProg(80 * 1024 * 1024)
+				}
+				time.Sleep(80 * time.Millisecond)
+				return dnd.Payload{Kind: proto.ClipKindFiles, Files: []string{"/tmp/koc.pptx"}}, false, nil
+			},
+			func(x, y float64) dnd.DropTarget {
+				if x == 880 && y == 620 {
+					return dnd.DropTarget{WindowID: 9988, AppName: "微信"}
+				}
+				return dnd.DropTarget{}
+			},
+			nil,
+			func(dnd.Payload) error { clipWritten.Store(true); return nil },
+			func(e proto.DragEndEvent) { endEv = e },
+			func(string, ...any) {},
+		)
+		if err != nil || !handled {
+			t.Errorf("expected handled=true err=nil, got handled=%v err=%v", handled, err)
+		}
+	}()
+
+	time.Sleep(35 * time.Millisecond)
+	leftDown.Store(false)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("chat window auto-paste timed out")
+	}
+
+	if !clipWritten.Load() {
+		t.Fatal("expected clipboard to be populated before auto-paste")
+	}
+	if !endEv.Completed || endEv.Reason != "auto_paste:微信" {
+		t.Fatalf("expected Completed=true auto_paste:微信, got %+v", endEv)
+	}
+	mockBe.mu.Lock()
+	defer mockBe.mu.Unlock()
+	if len(mockBe.dropPastePts) != 1 || mockBe.dropPastePts[0][0] != 880 || mockBe.dropPastePts[0][1] != 620 {
+		t.Fatalf("expected PerformDropPasteAt(880, 620), got %v", mockBe.dropPastePts)
+	}
+}
+
+func TestMaterializeEarlyReleaseWindowChangedSkipsAutoPaste(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	mockBe := &mockDnDBackend{}
+	ev := proto.DragEnterEvent{
+		DragID:    "drag-chat-2",
+		Kind:      proto.ClipKindFiles,
+		Files:     []proto.FileMeta{{Name: "big.pptx", Size: 158 * 1024 * 1024}},
+		TotalSize: 158 * 1024 * 1024,
+	}
+
+	var leftDown atomic.Bool
+	leftDown.Store(true)
+	var winID atomic.Uint64
+	winID.Store(9988)
+	var endEv proto.DragEndEvent
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		_, _, _, _, _, _ = materializeWithTracking(
+			ctx, mockBe, ev, 100, 100, false,
+			func() bool { return leftDown.Load() },
+			func() (float64, float64) { return 880, 620 },
+			func(_ context.Context, _ proto.DragEnterEvent, _ func(int64)) (dnd.Payload, bool, error) {
+				time.Sleep(150 * time.Millisecond)
+				return dnd.Payload{Kind: proto.ClipKindFiles, Files: []string{"/tmp/big.pptx"}}, false, nil
+			},
+			func(_, _ float64) dnd.DropTarget {
+				return dnd.DropTarget{WindowID: winID.Load(), AppName: "微信"}
+			},
+			nil,
+			func(dnd.Payload) error { return nil },
+			func(e proto.DragEndEvent) { endEv = e },
+			func(string, ...any) {},
+		)
+	}()
+
+	time.Sleep(35 * time.Millisecond)
+	leftDown.Store(false)
+	// 传输期间原微信窗口被其他窗口遮挡（WindowID 变化）。
+	time.Sleep(40 * time.Millisecond)
+	winID.Store(7766)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("window changed guard timed out")
+	}
+
+	if !endEv.Completed || !strings.Contains(endEv.Reason, "window_changed") {
+		t.Fatalf("expected clipboard_fallback:window_changed, got %+v", endEv)
+	}
+	mockBe.mu.Lock()
+	defer mockBe.mu.Unlock()
+	if len(mockBe.dropPastePts) != 0 {
+		t.Fatalf("must NOT auto-paste when target window changed/occluded, got %v", mockBe.dropPastePts)
 	}
 }

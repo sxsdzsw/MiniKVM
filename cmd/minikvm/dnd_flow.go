@@ -337,7 +337,14 @@ func progressCardTitle(ev proto.DragEnterEvent) string {
 	return "📄 " + label
 }
 
-func formatProgressSubtitle(doneBytes, totalBytes int64, elapsed time.Duration, destDir string) string {
+func dropTargetDisplayName(t dnd.DropTarget) string {
+	if t.Dir != "" {
+		return filepath.Base(t.Dir)
+	}
+	return t.AppName
+}
+
+func formatProgressSubtitle(doneBytes, totalBytes int64, elapsed time.Duration, targetLabel string) string {
 	doneMB := float64(doneBytes) / (1024 * 1024)
 	totalMB := float64(totalBytes) / (1024 * 1024)
 	if totalMB > 0 && doneMB > totalMB {
@@ -360,8 +367,8 @@ func formatProgressSubtitle(doneBytes, totalBytes int64, elapsed time.Duration, 
 	} else {
 		base = fmt.Sprintf("%.1f MB%s", doneMB, speedStr)
 	}
-	if destDir != "" {
-		base += " → " + filepath.Base(destDir)
+	if targetLabel != "" {
+		base += " → " + targetLabel
 	}
 	return base
 }
@@ -372,25 +379,29 @@ func deliverDeferredDrop(
 	showCard bool,
 	ev proto.DragEnterEvent,
 	payload dnd.Payload,
-	destDir string,
+	target dnd.DropTarget,
+	dropX, dropY float64,
+	inspectTarget func(x, y float64) dnd.DropTarget,
 	reason string,
 	writeClip func(dnd.Payload) error,
 	sendEnd func(proto.DragEndEvent),
 	logf func(string, ...any),
 ) {
 	cardTitle := progressCardTitle(ev)
-	if payload.Kind == proto.ClipKindFiles && destDir != "" {
-		placed, err := moveOrCopyIntoDir(payload.Files, destDir)
+	// 1. 落点是桌面或打开的访达/资源管理器目录：直接后台瞬移落盘（0 焦点干扰）。
+	if payload.Kind == proto.ClipKindFiles && target.Dir != "" {
+		placed, err := moveOrCopyIntoDir(payload.Files, target.Dir)
 		if err == nil && len(placed) > 0 {
 			_ = writeClip(dnd.Payload{Kind: proto.ClipKindFiles, Files: placed})
-			destName := filepath.Base(destDir)
+			destName := filepath.Base(target.Dir)
 			logf("跨屏传输完成，已自动放入「%s」 ✓ (%s)", destName, describeDragEvent(ev))
 			showProgressAutoHide(dndBe, progGen, cardTitle, "已自动放入「"+destName+"」", 100, 1, 2600*time.Millisecond)
 			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "auto_dir:" + destName})
 			return
 		}
-		logf("自动放入目录「%s」失败 (%v)，已改为剪贴板兜底", destDir, err)
+		logf("自动放入目录「%s」失败 (%v)，尝试剪贴板/粘贴兜底", target.Dir, err)
 	}
+
 	if werr := writeClip(payload); werr != nil {
 		logf("写入剪贴板兜底失败: %v", werr)
 		if showCard {
@@ -399,6 +410,29 @@ func deliverDeferredDrop(
 		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: werr.Error()})
 		return
 	}
+
+	// 2. 落点是微信/钉钉等聊天窗口或普通 App：传完前核验落点坐标下方仍是同一个窗口，防止遮挡误粘！
+	if target.WindowID != 0 && dndBe != nil && inspectTarget != nil {
+		nowTarget := inspectTarget(dropX, dropY)
+		label := target.AppName
+		if label == "" {
+			label = "目标窗口"
+		}
+		if nowTarget.WindowID == target.WindowID {
+			dndBe.PerformDropPasteAt(dropX, dropY)
+			logf("跨屏传输完成，已自动粘贴到「%s」 ✓ (%s)", label, describeDragEvent(ev))
+			showProgressAutoHide(dndBe, progGen, cardTitle, "已自动粘贴到「"+label+"」", 100, 1, 2600*time.Millisecond)
+			sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "auto_paste:" + label})
+			return
+		}
+		logf("跨屏传输完成，但原落点窗口「%s」已被遮挡或关闭，已写入剪贴板请手动粘贴 (%s)", label, describeDragEvent(ev))
+		if showCard {
+			showProgressAutoHide(dndBe, progGen, cardTitle, "「"+label+"」已遮挡，已写入剪贴板请手动粘贴", 100, 1, 3000*time.Millisecond)
+		}
+		sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback:window_changed"})
+		return
+	}
+
 	logf("拖放内容已就绪（%s），已写入本机剪贴板，按粘贴即可使用 (%s)", reason, describeDragEvent(ev))
 	if showCard {
 		showProgressAutoHide(dndBe, progGen, cardTitle, "已写入剪贴板，按粘贴即可使用", 100, 1, 2600*time.Millisecond)
@@ -406,10 +440,11 @@ func deliverDeferredDrop(
 	sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: true, Reason: "clipboard_fallback"})
 }
 
-// materializeWithTracking 负责在下载载荷期间展示跟手进度气泡、角落实时进度条卡片，并处理提前松手自动落盘：
+// materializeWithTracking 负责在下载载荷期间展示跟手进度气泡、角落实时进度条卡片，并处理提前松手自动投放：
 // 1) 下载完成时用户仍按住左键 -> 返回 handled=false 继续原生拖拽或跟手粘贴；
-// 2) 下载未完用户提前松手 -> 0ms 立即释放回边锁（鼠标马上可滑回原电脑），后台实时刷新角落进度条，
-//    传完后自动放入松手处桌面/文件夹并亮绿勾提示。
+// 2) 下载未完用户提前松手 -> 0ms 立即释放回边锁，后台实时刷新角落进度条：
+//    - 落在桌面/文件夹 -> 传完直接静默放入目标文件夹；
+//    - 落在微信/钉钉等聊天窗 -> 传完核验仍是同一窗口后自动激活并粘贴，被遮挡则安全降级剪贴板。
 func materializeWithTracking(
 	ctx context.Context,
 	dndBe dnd.Backend,
@@ -419,7 +454,7 @@ func materializeWithTracking(
 	isLeftDown func() bool,
 	getCursorPos func() (float64, float64),
 	materialize func(context.Context, proto.DragEnterEvent, func(int64)) (dnd.Payload, bool, error),
-	resolveDropDir func(x, y float64) (string, bool),
+	inspectTarget func(x, y float64) dnd.DropTarget,
 	onEarlyRelease func(),
 	writeClip func(dnd.Payload) error,
 	sendEnd func(proto.DragEndEvent),
@@ -452,7 +487,7 @@ func materializeWithTracking(
 	startedAt := time.Now()
 	lastCardAt := time.Time{}
 
-	updateProgressCard := func(destDir string, force bool) {
+	updateProgressCard := func(targetLabel string, force bool) {
 		if dndBe == nil {
 			return
 		}
@@ -476,7 +511,7 @@ func materializeWithTracking(
 				pct = 1
 			}
 		}
-		dndBe.ShowProgress(cardTitle, formatProgressSubtitle(done, ev.TotalSize, now.Sub(startedAt), destDir), pct, 0)
+		dndBe.ShowProgress(cardTitle, formatProgressSubtitle(done, ev.TotalSize, now.Sub(startedAt), targetLabel), pct, 0)
 	}
 
 	for {
@@ -520,27 +555,35 @@ func materializeWithTracking(
 					dndBe.HideGhost()
 					ghostShown = false
 				}
-				// 先 0ms 立即释放回边锁，让鼠标立刻可以自由切回原电脑，绝不因目录查询卡手！
+				// 先 0ms 立即释放回边锁，让鼠标立刻可以自由切回原电脑，绝不因窗口查询卡手！
 				dropX, dropY := lastX, lastY
 				if onEarlyRelease != nil {
 					onEarlyRelease()
 				}
-				var destMu sync.Mutex
-				var destDir string
-				destReady := make(chan struct{})
+				var targetMu sync.Mutex
+				var lockedTarget dnd.DropTarget
+				targetReady := make(chan struct{})
 				go func() {
-					defer close(destReady)
-					if ev.Kind == proto.ClipKindFiles && resolveDropDir != nil {
-						if d, ok := resolveDropDir(dropX, dropY); ok {
-							destMu.Lock()
-							destDir = d
-							destMu.Unlock()
-							logf("已锁定落点文件夹「%s」，后台传完后将自动放入（可先切回继续其他操作）", filepath.Base(d))
+					defer close(targetReady)
+					if inspectTarget == nil {
+						return
+					}
+					t := inspectTarget(dropX, dropY)
+					targetMu.Lock()
+					lockedTarget = t
+					targetMu.Unlock()
+					if t.Dir != "" && ev.Kind == proto.ClipKindFiles {
+						logf("已锁定落点文件夹「%s」，后台传完后将自动放入（可先切回继续其他操作）", filepath.Base(t.Dir))
+					} else if t.WindowID != 0 {
+						name := t.AppName
+						if name == "" {
+							name = "目标窗口"
 						}
+						logf("已锁定落点窗口「%s」，后台传完后将自动粘贴（若窗口未被遮挡）", name)
 					}
 				}()
 
-				// 后台传输期间持续每 100ms 刷新角落进度条卡片，直到传输完毕自动落盘变绿勾。
+				// 后台传输期间持续每 100ms 刷新角落进度条卡片，直到传输完毕自动落盘/粘贴并变绿勾。
 				updateProgressCard("", true)
 				progTicker := time.NewTicker(100 * time.Millisecond)
 				defer progTicker.Stop()
@@ -552,22 +595,22 @@ func materializeWithTracking(
 						}
 						return dnd.Payload{}, false, lastX, lastY, true, ctx.Err()
 					case <-progTicker.C:
-						destMu.Lock()
-						curDest := destDir
-						destMu.Unlock()
-						updateProgressCard(curDest, true)
+						targetMu.Lock()
+						lbl := dropTargetDisplayName(lockedTarget)
+						targetMu.Unlock()
+						updateProgressCard(lbl, true)
 					case res := <-doneCh:
-						<-destReady
-						destMu.Lock()
-						finalDest := destDir
-						destMu.Unlock()
+						<-targetReady
+						targetMu.Lock()
+						finalTarget := lockedTarget
+						targetMu.Unlock()
 						if res.err != nil {
 							logf("拉取跨屏拖放内容失败: %v", res.err)
 							showProgressAutoHide(dndBe, progGen, cardTitle, "传输失败："+res.err.Error(), 100, -1, 3500*time.Millisecond)
 							sendEnd(proto.DragEndEvent{DragID: ev.DragID, Completed: false, Reason: res.err.Error()})
 							return dnd.Payload{}, false, lastX, lastY, true, res.err
 						}
-						deliverDeferredDrop(dndBe, progGen, true, ev, res.payload, finalDest, "已提前松开鼠标", writeClip, sendEnd, logf)
+						deliverDeferredDrop(dndBe, progGen, true, ev, res.payload, finalTarget, dropX, dropY, inspectTarget, "已提前松开鼠标", writeClip, sendEnd, logf)
 						return dnd.Payload{}, false, lastX, lastY, true, nil
 					}
 				}
@@ -1029,7 +1072,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 	if mode == "ghost_paste" && dndBe != nil {
 		payload, _, lx, ly, handled, err := materializeWithTracking(
 			ctx, dndBe, ev, entryX, entryY, true,
-			isLeftDown, getCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
+			isLeftDown, getCursorPos, a.materializeDragPayloadWithProgress, dnd.InspectDropTargetAt,
 			nil, writeClip, sendEnd, a.addLog,
 		)
 		if handled {
@@ -1046,7 +1089,7 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 
 	payload, fallbackOnly, lx, ly, handled, err := materializeWithTracking(
 		ctx, dndBe, ev, entryX, entryY, false,
-		isLeftDown, getCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
+		isLeftDown, getCursorPos, a.materializeDragPayloadWithProgress, dnd.InspectDropTargetAt,
 		nil, writeClip, sendEnd, a.addLog,
 	)
 	if handled {
@@ -1060,23 +1103,17 @@ func (a *miniKVMApp) handleServerDragEnterFromClient(ctx context.Context, peer *
 	entryX, entryY = lx, ly
 
 	if fallbackOnly || dndBe == nil {
-		var destDir string
-		if ev.Kind == proto.ClipKindFiles {
-			destDir, _ = dnd.ResolveDropDirAt(entryX, entryY)
-		}
-		deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, destDir, "超过直拖大小上限", writeClip, sendEnd, a.addLog)
+		target := dnd.InspectDropTargetAt(entryX, entryY)
+		deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, target, entryX, entryY, dnd.InspectDropTargetAt, "超过直拖大小上限", writeClip, sendEnd, a.addLog)
 		return
 	}
 
 	// 下载完成后实时核验物理左键状态与最新光标位置：
-	// 若下载完成的瞬间用户恰好刚松手，尝试直接放入落点文件夹，否则启动原生拖拽（秒退自动无缝接力跟手气泡）。
+	// 若下载完成的瞬间用户恰好刚松手，自动放入文件夹或贴入目标聊天窗，否则启动原生拖拽（秒退自动无缝接力跟手气泡）。
 	if hook != nil {
 		if !isLeftDown() {
-			var destDir string
-			if ev.Kind == proto.ClipKindFiles {
-				destDir, _ = dnd.ResolveDropDirAt(entryX, entryY)
-			}
-			deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, destDir, "已提前松手", writeClip, sendEnd, a.addLog)
+			target := dnd.InspectDropTargetAt(entryX, entryY)
+			deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, target, entryX, entryY, dnd.InspectDropTargetAt, "已提前松手", writeClip, sendEnd, a.addLog)
 			return
 		}
 		if cx, cy := getCursorPos(); cx != 0 || cy != 0 {
@@ -1178,7 +1215,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 		defer injector.SetSuppressReturnEdge(false)
 		payload, _, lx, ly, handled, err := materializeWithTracking(
 			ctx, dndBe, ev, startX, startY, true,
-			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
+			isLeftDown, injector.CurrentCursorPos, a.materializeDragPayloadWithProgress, dnd.InspectDropTargetAt,
 			onEarlyRelease, writeClip, sendEnd, a.addLog,
 		)
 		if handled {
@@ -1195,7 +1232,7 @@ func (a *miniKVMApp) handleClientDragEnter(
 
 	payload, fallbackOnly, lx, ly, handled, err := materializeWithTracking(
 		ctx, dndBe, ev, startX, startY, false,
-		isLeftDown, injector.CurrentCursorPos, a.materializeDragPayloadWithProgress, dnd.ResolveDropDirAt,
+		isLeftDown, injector.CurrentCursorPos, a.materializeDragPayloadWithProgress, dnd.InspectDropTargetAt,
 		onEarlyRelease, writeClip, sendEnd, a.addLog,
 	)
 	if handled {
@@ -1208,18 +1245,15 @@ func (a *miniKVMApp) handleClientDragEnter(
 		return
 	}
 
-	// 如果文件超过直拖阈值，或在下载完成瞬间用户刚好松开左键，优先自动放入目标桌面/文件夹，否则写剪贴板兜底。
+	// 如果文件超过直拖阈值，或在下载完成瞬间用户刚好松开左键，优先自动放入目标桌面/文件夹或粘贴至目标聊天窗。
 	if fallbackOnly || dragReleasedFlag.Load() || dndBe == nil {
 		injector.SetSuppressReturnEdge(false)
 		reason := "已提前松开鼠标"
 		if fallbackOnly {
 			reason = "超过直拖大小上限"
 		}
-		var destDir string
-		if ev.Kind == proto.ClipKindFiles {
-			destDir, _ = dnd.ResolveDropDirAt(lx, ly)
-		}
-		deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, destDir, reason, writeClip, sendEnd, a.addLog)
+		target := dnd.InspectDropTargetAt(lx, ly)
+		deliverDeferredDrop(dndBe, globalProgressGen.Add(1), true, ev, payload, target, lx, ly, dnd.InspectDropTargetAt, reason, writeClip, sendEnd, a.addLog)
 		return
 	}
 

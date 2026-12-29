@@ -16,6 +16,13 @@ type Payload struct {
 	Data  []byte         // UTF-8 text or PNG image bytes
 }
 
+// DropTarget describes the OS target under the cursor when a user drops a transferring payload.
+type DropTarget struct {
+	Dir      string // 非空表示桌面或打开的访达/资源管理器文件夹路径，可直接落盘
+	WindowID uint64 // 目标窗口唯一标识（macOS CGWindowNumber / Windows root HWND），用于传完前防遮挡核验
+	AppName  string // 目标应用/窗口名称（如「微信」「钉钉」「桌面」），用于进度卡片与日志提示
+}
+
 // Empty reports whether the payload carries no transferable content.
 func (p Payload) Empty() bool {
 	switch p.Kind {

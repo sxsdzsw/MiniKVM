@@ -3,68 +3,61 @@
 package dnd
 
 /*
-extern int mk_dnd_window_role_at(double cgX, double cgY);
+#include <stdint.h>
+#include <stdlib.h>
+extern int mk_dnd_inspect_window_at(double cgX, double cgY, uint64_t *outWinID, char *outAppName, int outAppCap);
+extern char* mk_dnd_query_finder_windows(void);
 */
 import "C"
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
+	"unsafe"
 )
 
-// ResolveDropDirAt 判断 macOS 光标 (x, y) 所在位置是否对应桌面或打开的 Finder 文件夹窗口，
-// 若命中则返回该目标本地目录路径（用于大文件提前松手时后台静默落盘）。
-func ResolveDropDirAt(x, y float64) (string, bool) {
-	role := int(C.mk_dnd_window_role_at(C.double(x), C.double(y)))
+// InspectDropTargetAt 识别 macOS 光标 (x, y) 下方的落点：
+// - 桌面/访达文件夹窗口：返回 Dir（可直接后台落盘）
+// - 微信/钉钉等聊天或普通 App 窗口：返回 WindowID + AppName（传完后核验仍是同一窗口再自动粘贴）
+func InspectDropTargetAt(x, y float64) DropTarget {
+	var winID C.uint64_t
+	var appBuf [128]C.char
+	role := int(C.mk_dnd_inspect_window_at(C.double(x), C.double(y), &winID, &appBuf[0], C.int(len(appBuf))))
+	appName := strings.TrimSpace(C.GoString(&appBuf[0]))
+
 	switch role {
 	case 0:
 		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", false
+		if err == nil && home != "" {
+			desk := filepath.Join(home, "Desktop")
+			if st, serr := os.Stat(desk); serr == nil && st.IsDir() {
+				return DropTarget{Dir: desk, AppName: "桌面"}
+			}
 		}
-		desk := filepath.Join(home, "Desktop")
-		if st, err := os.Stat(desk); err == nil && st.IsDir() {
-			return desk, true
-		}
-		return "", false
+		return DropTarget{}
 	case 1:
-		return resolveFinderWindowDirAt(x, y)
+		if dir, ok := resolveFinderWindowDirAt(x, y); ok {
+			return DropTarget{Dir: dir, WindowID: uint64(winID), AppName: "访达"}
+		}
+		// 若用户未授权控制访达或落在虚拟视图，保留 WindowID 退化为自动粘贴到该访达窗口。
+		if appName == "" {
+			appName = "访达"
+		}
+		return DropTarget{WindowID: uint64(winID), AppName: appName}
 	default:
-		return "", false
+		return DropTarget{WindowID: uint64(winID), AppName: appName}
 	}
 }
 
 func resolveFinderWindowDirAt(x, y float64) (string, bool) {
-	// 放宽至 10s：正常查询约 80ms，首次触发 macOS「允许控制访达」系统弹窗时留足用户点击时间（已异步执行不卡鼠标）。
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// 注意：AppleScript 中必须按索引访问 Finder window i，直接 repeat with w in every Finder window
-	// 会返回引用导致 target of w 转 alias 失败。
-	const script = `tell application "Finder"
-set out to ""
-set n to count of Finder windows
-repeat with i from 1 to n
-	try
-		set w to Finder window i
-		set b to bounds of w
-		set p to POSIX path of ((target of w) as alias)
-		set out to out & (item 1 of b) & "," & (item 2 of b) & "," & (item 3 of b) & "," & (item 4 of b) & "|" & p & linefeed
-	end try
-end repeat
-return out
-end tell`
-
-	out, err := exec.CommandContext(ctx, "osascript", "-e", script).Output()
-	if err != nil {
+	cRes := C.mk_dnd_query_finder_windows()
+	if cRes == nil {
 		return "", false
 	}
-	return matchFinderBoundsLine(string(out), x, y)
+	defer C.free(unsafe.Pointer(cRes))
+	return matchFinderBoundsLine(C.GoString(cRes), x, y)
 }
 
 func matchFinderBoundsLine(raw string, x, y float64) (string, bool) {

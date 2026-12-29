@@ -2,6 +2,6 @@
 
 package dnd
 
-func ResolveDropDirAt(_, _ float64) (string, bool) {
-	return "", false
+func InspectDropTargetAt(_, _ float64) DropTarget {
+	return DropTarget{}
 }
