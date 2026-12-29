@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	dragProbeTimeout          = 140 * time.Millisecond
+	dragProbeTimeout          = 220 * time.Millisecond
 	dragDownloadTimeout       = 5 * time.Minute
 	ghostTrackInterval        = 16 * time.Millisecond
 	ghostTrackTimeout         = 30 * time.Second

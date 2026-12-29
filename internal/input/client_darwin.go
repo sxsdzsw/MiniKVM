@@ -612,7 +612,13 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 				if probeX > maxX {
 					probeX = maxX
 				}
+				// 先把虚拟坐标与系统真实光标贴齐边缘，避免快速甩边时真实光标停在屏内几十像素处导致捕获窗打空。
+				c.curX = probeX
+				c.curY = ny
+				c.lastMoveAt = now
+				c.dragStarted = true
 				c.mu.Unlock()
+				C.mk_post_mouse_move(C.double(probeX), C.double(ny), C.int(dx), C.int(dy), C.int(btn), C.int64_t(evNum), C.uint64_t(modFlags))
 				go dragCb(normY, probeX, ny)
 				return
 			}

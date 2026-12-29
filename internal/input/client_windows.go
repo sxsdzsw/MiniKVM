@@ -444,7 +444,11 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 				if probeX > vRight {
 					probeX = vRight
 				}
+				c.curX = probeX
+				c.curY = ny
+				c.lastMoveAt = now
 				c.mu.Unlock()
+				procSetCursorPos.Call(uintptr(probeX), uintptr(ny))
 				go dragCb(normY, float64(probeX), float64(ny))
 				return
 			}

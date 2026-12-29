@@ -15,6 +15,8 @@ static const int kMKDragImage = 2;
 static const int kMKDragText  = 3;
 static const int64_t kMKDndEventTag = 0x4D4B444E; // "MKDN"
 static const CGFloat kMKInitiatorSize = 160.0;
+static const CGFloat kMKCatcherW = 96.0;
+static const CGFloat kMKCatcherH = 220.0;
 
 static CGFloat mk_primary_display_height(void) {
     CGRect b = CGDisplayBounds(CGMainDisplayID());
@@ -34,6 +36,23 @@ static CGRect mk_display_bounds_for_point(double cgX, double cgY) {
         return CGDisplayBounds(disp);
     }
     return CGDisplayBounds(CGMainDisplayID());
+}
+
+static NSRect mk_catcher_rect_for_cg_point(double cgX, double cgY) {
+    CGRect db = mk_display_bounds_for_point(cgX, cgY);
+    CGFloat x = (CGFloat)cgX - kMKCatcherW * 0.5;
+    if (x < db.origin.x) x = db.origin.x;
+    if (x + kMKCatcherW > db.origin.x + db.size.width) {
+        x = db.origin.x + db.size.width - kMKCatcherW;
+    }
+    CGFloat topY = (CGFloat)cgY - kMKCatcherH * 0.5;
+    if (topY < db.origin.y) topY = db.origin.y;
+    if (topY + kMKCatcherH > db.origin.y + db.size.height) {
+        topY = db.origin.y + db.size.height - kMKCatcherH;
+    }
+    CGFloat primaryH = mk_primary_display_height();
+    CGFloat cocoaY = primaryH - (topY + kMKCatcherH);
+    return NSMakeRect(x, cocoaY, kMKCatcherW, kMKCatcherH);
 }
 
 static NSRect mk_ghost_rect_for_cg_point(double cgX, double cgY, CGFloat w, CGFloat h) {
@@ -99,7 +118,7 @@ static void mk_post_escape_key(void) {
 - (void)extractFromPasteboard:(NSPasteboard *)pb {
     if (pb == nil) return;
 
-    // 1. 优先读取文件与文件夹 URL。
+    // 1. 优先读取文件与文件夹 URL（同时兼容微信/钉钉/Electron 使用的 legacy NSFilenamesPboardType）。
     NSArray *classes = @[ [NSURL class] ];
     NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
     NSArray *urls = [pb readObjectsForClasses:classes options:opts];
@@ -108,6 +127,23 @@ static void mk_post_escape_key(void) {
         for (NSURL *u in urls) {
             if ([u isFileURL] && [u path] != nil) {
                 [paths addObject:[u path]];
+            }
+        }
+        if ([paths count] > 0) {
+            NSString *joined = [paths componentsJoinedByString:@"\n"];
+            const char *utf8 = [joined UTF8String];
+            if (utf8 != NULL) {
+                goDarwinDnDCaptured(kMKDragFiles, utf8, NULL, 0);
+                return;
+            }
+        }
+    }
+    id legacyFiles = [pb propertyListForType:@"NSFilenamesPboardType"];
+    if ([legacyFiles isKindOfClass:[NSArray class]] && [(NSArray *)legacyFiles count] > 0) {
+        NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:[(NSArray *)legacyFiles count]];
+        for (id item in (NSArray *)legacyFiles) {
+            if ([item isKindOfClass:[NSString class]] && [(NSString *)item length] > 0) {
+                [paths addObject:(NSString *)item];
             }
         }
         if ([paths count] > 0) {
@@ -395,14 +431,15 @@ static void mk_ensure_ghost_on_main(void) {
 
 static void mk_ensure_panels_on_main(void) {
     if (gCatcherPanel == nil) {
-        gCatcherView = [[MKDragCatcherView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
+        gCatcherView = [[MKDragCatcherView alloc] initWithFrame:NSMakeRect(0, 0, kMKCatcherW, kMKCatcherH)];
         [gCatcherView registerForDraggedTypes:@[
             NSPasteboardTypeFileURL,
+            @"NSFilenamesPboardType",
             NSPasteboardTypePNG,
             NSPasteboardTypeTIFF,
             NSPasteboardTypeString
         ]];
-        gCatcherPanel = mk_create_overlay_panel(gCatcherView, 64.0);
+        gCatcherPanel = mk_create_overlay_panel(gCatcherView, kMKCatcherW);
     }
     if (gInitiatorPanel == nil) {
         gInitiatorView = [[MKDragInitiatorView alloc] initWithFrame:NSMakeRect(0, 0, kMKInitiatorSize, kMKInitiatorSize)];
@@ -417,24 +454,46 @@ void mk_dnd_init(void) {
     });
 }
 
+static void mk_post_probe_drag_nudge(double x, double y) {
+    CGEventRef dragEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, CGPointMake(x, y), kCGMouseButtonLeft);
+    if (dragEv != NULL) {
+        CGEventSetIntegerValueField(dragEv, kCGMouseEventButtonNumber, 0);
+        CGEventSetDoubleValueField(dragEv, kCGMouseEventPressure, 1.0);
+        CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, kMKDndEventTag);
+        CGEventPost(kCGHIDEventTap, dragEv);
+        CFRelease(dragEv);
+    }
+}
+
 void mk_dnd_probe_show(double cgX, double cgY) {
     dispatch_async(dispatch_get_main_queue(), ^{
         mk_ensure_panels_on_main();
         gCatcherView.reportedThisProbe = NO;
+
+        // 实时重读当前真实系统光标坐标，保证 96x220 贴边捕获区 100% 包住鼠标。
+        double px = cgX, py = cgY;
+        CGEventRef curEv = CGEventCreate(NULL);
+        if (curEv != NULL) {
+            CGPoint live = CGEventGetLocation(curEv);
+            CFRelease(curEv);
+            px = live.x;
+            py = live.y;
+        }
         [gCatcherPanel setIgnoresMouseEvents:NO];
-        [gCatcherPanel setFrame:mk_panel_rect_for_cg_point(cgX, cgY, 64.0) display:NO];
+        [gCatcherPanel setFrame:mk_catcher_rect_for_cg_point(px, py) display:NO];
         [gCatcherPanel orderFrontRegardless];
 
-        // 轻推 2pt LeftMouseDragged（向屏内偏移再推回）触发 WindowServer 立即对 Catcher 进行拖拽命中测试。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            CGRect mainB = CGDisplayBounds(CGMainDisplayID());
-            double nudgeX = (cgX >= mainB.origin.x + mainB.size.width - 10.0) ? (cgX - 2.0) : (cgX + 2.0);
-            CGPoint pt = CGPointMake(nudgeX, cgY);
-            CGEventRef dragEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft);
-            if (dragEv != NULL) {
-                CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, kMKDndEventTag);
-                CGEventPost(kCGHIDEventTap, dragEv);
-                CFRelease(dragEv);
+        // 10ms 和 35ms 各向屏内微推一次真实拖拽事件，确保 WindowServer 立刻对 Catcher 回调 draggingEntered:。
+        CGRect db = mk_display_bounds_for_point(px, py);
+        double dir = (px >= db.origin.x + db.size.width - 12.0) ? -1.0 : 1.0;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (gCatcherView != nil && !gCatcherView.reportedThisProbe) {
+                mk_post_probe_drag_nudge(px + dir * 3.0, py);
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (gCatcherView != nil && !gCatcherView.reportedThisProbe) {
+                mk_post_probe_drag_nudge(px + dir * 6.0, py);
             }
         });
     });
