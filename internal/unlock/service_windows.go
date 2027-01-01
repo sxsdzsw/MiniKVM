@@ -91,6 +91,7 @@ var (
 	procSendInputUnlock             = user32Unlock.NewProc("SendInput")
 	procGetSystemMetricsUnlock      = user32Unlock.NewProc("GetSystemMetrics")
 	procVkKeyScanW                  = user32Unlock.NewProc("VkKeyScanW")
+	procMapVirtualKeyWUnlock        = user32Unlock.NewProc("MapVirtualKeyW")
 	procSetProcessDpiAwareCtxUnlock = user32Unlock.NewProc("SetProcessDpiAwarenessContext")
 )
 
@@ -605,29 +606,53 @@ func performWinlogonUnlock() error {
 	}
 
 	runes := []rune(string(secretBytes))
-	for _, ch := range runes {
-		if !isCurrentDesktopWinlogon() {
-			return nil
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			// 首次输入若恰逢锁屏幕布尚未完全展开，先清理可能残留字符并稍作等待后重试一次。
+			time.Sleep(600 * time.Millisecond)
+			if !isCurrentDesktopWinlogon() {
+				return nil
+			}
 		}
-		sendRuneToWinlogon(ch)
-		time.Sleep(28 * time.Millisecond)
-	}
 
-	// Windows Hello PIN 输入最后一位后通常自动提交；稍等片刻若仍停在锁屏再补发回车（兼容密码模式）。
-	for i := 0; i < 8; i++ {
-		time.Sleep(50 * time.Millisecond)
-		if !isCurrentDesktopWinlogon() {
-			return nil
+		// 清空输入框中可能残留的字符（Ctrl+A -> Backspace）。
+		sendVKRaw(0xA2, true) // VK_LCONTROL
+		time.Sleep(10 * time.Millisecond)
+		sendVKRaw(0x41, true) // 'A'
+		time.Sleep(12 * time.Millisecond)
+		sendVKRaw(0x41, false)
+		time.Sleep(10 * time.Millisecond)
+		sendVKRaw(0xA2, false)
+		time.Sleep(15 * time.Millisecond)
+		sendVKRaw(0x08, true) // VK_BACK
+		time.Sleep(15 * time.Millisecond)
+		sendVKRaw(0x08, false)
+		time.Sleep(40 * time.Millisecond)
+
+		for _, ch := range runes {
+			if !isCurrentDesktopWinlogon() {
+				return nil
+			}
+			sendRuneToWinlogon(ch)
+			time.Sleep(28 * time.Millisecond)
 		}
-	}
-	sendVKRaw(0x0D, true) // VK_RETURN
-	time.Sleep(25 * time.Millisecond)
-	sendVKRaw(0x0D, false)
 
-	for i := 0; i < 20; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if !isCurrentDesktopWinlogon() {
-			return nil
+		// Windows Hello PIN 输入最后一位后通常自动提交；稍等片刻若仍停在锁屏再补发回车（兼容密码模式）。
+		for i := 0; i < 8; i++ {
+			time.Sleep(50 * time.Millisecond)
+			if !isCurrentDesktopWinlogon() {
+				return nil
+			}
+		}
+		sendVKRaw(0x0D, true) // VK_RETURN
+		time.Sleep(25 * time.Millisecond)
+		sendVKRaw(0x0D, false)
+
+		for i := 0; i < 18; i++ {
+			time.Sleep(100 * time.Millisecond)
+			if !isCurrentDesktopWinlogon() {
+				return nil
+			}
 		}
 	}
 	return errors.New("已输入 PIN/密码但 Windows 仍停留在锁屏界面，请确认凭据正确或切换为密码/PIN输入框")
@@ -795,9 +820,15 @@ func sendVKRaw(vk uint16, down bool) {
 	case 0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x21, 0x22, 0x2E, 0xA3, 0xA5, 0x5B, 0x5C:
 		flags |= keyExtU
 	}
+	var scan uint16
+	if procMapVirtualKeyWUnlock.Find() == nil {
+		s, _, _ := procMapVirtualKeyWUnlock.Call(uintptr(vk), 0) // MAPVK_VK_TO_VSC
+		scan = uint16(s & 0xFF)
+	}
 	var in winKeybdInputU
 	in.Type = inputKeyboardU
 	in.Ki.WVk = vk
+	in.Ki.WScan = scan
 	in.Ki.DwFlags = flags
 	procSendInputUnlock.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
 }

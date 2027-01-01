@@ -29,6 +29,7 @@ int mk_unlock_save_password(const char *pwd) {
         NSMutableDictionary *addQuery = mk_keychain_base_query();
         addQuery[(__bridge id)kSecValueData] = data;
         addQuery[(__bridge id)kSecAttrLabel] = @"MiniKVM Auto Unlock";
+        addQuery[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
         OSStatus st = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
         return (int)st;
     }
@@ -83,14 +84,164 @@ static void mk_unlock_wake_display(void) {
     }
 }
 
-static void mk_post_unicode_char(CGEventSourceRef src, UniChar ch) {
+// 将标准 US ANSI ASCII 字符映射为 macOS 真实硬件虚拟键码（kVK_ANSI_*）及 Shift 标记。
+// macOS loginwindow 锁屏安全密码框常忽略 keyCode=0 的纯 Unicode 注入（甚至误当成 'a'），
+// 使用真实硬件虚拟键码 + Shift 修饰位可大幅提升锁屏自动解锁稳定性。
+static int mk_ascii_to_keycode(UniChar ch, CGKeyCode *outCode, int *outShift) {
+    *outShift = 0;
+    switch (ch) {
+        case 'a': *outCode = 0x00; return 1;
+        case 'b': *outCode = 0x0B; return 1;
+        case 'c': *outCode = 0x08; return 1;
+        case 'd': *outCode = 0x02; return 1;
+        case 'e': *outCode = 0x0E; return 1;
+        case 'f': *outCode = 0x03; return 1;
+        case 'g': *outCode = 0x05; return 1;
+        case 'h': *outCode = 0x04; return 1;
+        case 'i': *outCode = 0x22; return 1;
+        case 'j': *outCode = 0x26; return 1;
+        case 'k': *outCode = 0x28; return 1;
+        case 'l': *outCode = 0x25; return 1;
+        case 'm': *outCode = 0x2E; return 1;
+        case 'n': *outCode = 0x2D; return 1;
+        case 'o': *outCode = 0x1F; return 1;
+        case 'p': *outCode = 0x23; return 1;
+        case 'q': *outCode = 0x0C; return 1;
+        case 'r': *outCode = 0x0F; return 1;
+        case 's': *outCode = 0x01; return 1;
+        case 't': *outCode = 0x11; return 1;
+        case 'u': *outCode = 0x20; return 1;
+        case 'v': *outCode = 0x09; return 1;
+        case 'w': *outCode = 0x0D; return 1;
+        case 'x': *outCode = 0x07; return 1;
+        case 'y': *outCode = 0x10; return 1;
+        case 'z': *outCode = 0x06; return 1;
+
+        case 'A': *outCode = 0x00; *outShift = 1; return 1;
+        case 'B': *outCode = 0x0B; *outShift = 1; return 1;
+        case 'C': *outCode = 0x08; *outShift = 1; return 1;
+        case 'D': *outCode = 0x02; *outShift = 1; return 1;
+        case 'E': *outCode = 0x0E; *outShift = 1; return 1;
+        case 'F': *outCode = 0x03; *outShift = 1; return 1;
+        case 'G': *outCode = 0x05; *outShift = 1; return 1;
+        case 'H': *outCode = 0x04; *outShift = 1; return 1;
+        case 'I': *outCode = 0x22; *outShift = 1; return 1;
+        case 'J': *outCode = 0x26; *outShift = 1; return 1;
+        case 'K': *outCode = 0x28; *outShift = 1; return 1;
+        case 'L': *outCode = 0x25; *outShift = 1; return 1;
+        case 'M': *outCode = 0x2E; *outShift = 1; return 1;
+        case 'N': *outCode = 0x2D; *outShift = 1; return 1;
+        case 'O': *outCode = 0x1F; *outShift = 1; return 1;
+        case 'P': *outCode = 0x23; *outShift = 1; return 1;
+        case 'Q': *outCode = 0x0C; *outShift = 1; return 1;
+        case 'R': *outCode = 0x0F; *outShift = 1; return 1;
+        case 'S': *outCode = 0x01; *outShift = 1; return 1;
+        case 'T': *outCode = 0x11; *outShift = 1; return 1;
+        case 'U': *outCode = 0x20; *outShift = 1; return 1;
+        case 'V': *outCode = 0x09; *outShift = 1; return 1;
+        case 'W': *outCode = 0x0D; *outShift = 1; return 1;
+        case 'X': *outCode = 0x07; *outShift = 1; return 1;
+        case 'Y': *outCode = 0x10; *outShift = 1; return 1;
+        case 'Z': *outCode = 0x06; *outShift = 1; return 1;
+
+        case '0': *outCode = 0x1D; return 1;
+        case '1': *outCode = 0x12; return 1;
+        case '2': *outCode = 0x13; return 1;
+        case '3': *outCode = 0x14; return 1;
+        case '4': *outCode = 0x15; return 1;
+        case '5': *outCode = 0x17; return 1;
+        case '6': *outCode = 0x16; return 1;
+        case '7': *outCode = 0x1A; return 1;
+        case '8': *outCode = 0x1C; return 1;
+        case '9': *outCode = 0x19; return 1;
+
+        case ' ':  *outCode = 0x31; return 1;
+        case '-':  *outCode = 0x1B; return 1;
+        case '=':  *outCode = 0x18; return 1;
+        case '[':  *outCode = 0x21; return 1;
+        case ']':  *outCode = 0x1E; return 1;
+        case '\\': *outCode = 0x2A; return 1;
+        case ';':  *outCode = 0x29; return 1;
+        case '\'': *outCode = 0x27; return 1;
+        case ',':  *outCode = 0x2B; return 1;
+        case '.':  *outCode = 0x2F; return 1;
+        case '/':  *outCode = 0x2C; return 1;
+        case '`':  *outCode = 0x32; return 1;
+
+        case '!': *outCode = 0x12; *outShift = 1; return 1;
+        case '@': *outCode = 0x13; *outShift = 1; return 1;
+        case '#': *outCode = 0x14; *outShift = 1; return 1;
+        case '$': *outCode = 0x15; *outShift = 1; return 1;
+        case '%': *outCode = 0x17; *outShift = 1; return 1;
+        case '^': *outCode = 0x16; *outShift = 1; return 1;
+        case '&': *outCode = 0x1A; *outShift = 1; return 1;
+        case '*': *outCode = 0x1C; *outShift = 1; return 1;
+        case '(': *outCode = 0x19; *outShift = 1; return 1;
+        case ')': *outCode = 0x1D; *outShift = 1; return 1;
+        case '_': *outCode = 0x1B; *outShift = 1; return 1;
+        case '+': *outCode = 0x18; *outShift = 1; return 1;
+        case '{': *outCode = 0x21; *outShift = 1; return 1;
+        case '}': *outCode = 0x1E; *outShift = 1; return 1;
+        case '|': *outCode = 0x2A; *outShift = 1; return 1;
+        case ':': *outCode = 0x29; *outShift = 1; return 1;
+        case '"': *outCode = 0x27; *outShift = 1; return 1;
+        case '<': *outCode = 0x2B; *outShift = 1; return 1;
+        case '>': *outCode = 0x2F; *outShift = 1; return 1;
+        case '?': *outCode = 0x2C; *outShift = 1; return 1;
+        case '~': *outCode = 0x32; *outShift = 1; return 1;
+        default: return 0;
+    }
+}
+
+static void mk_post_keycode(CGEventSourceRef src, CGKeyCode code, CGEventFlags flags) {
+    CGEventRef down = CGEventCreateKeyboardEvent(src, code, true);
+    if (down != NULL) {
+        CGEventSetFlags(down, flags);
+        CGEventPost(kCGHIDEventTap, down);
+        CFRelease(down);
+    }
+    usleep(18 * 1000);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, code, false);
+    if (up != NULL) {
+        CGEventSetFlags(up, flags);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+    }
+}
+
+static void mk_post_shift_flag(CGEventSourceRef src, int down) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(src, (CGKeyCode)0x38, down ? true : false);
+    if (ev != NULL) {
+        CGEventSetType(ev, kCGEventFlagsChanged);
+        CGEventSetFlags(ev, down ? kCGEventFlagMaskShift : 0);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+static void mk_post_password_char(CGEventSourceRef src, UniChar ch) {
+    CGKeyCode code = 0;
+    int needShift = 0;
+    if (mk_ascii_to_keycode(ch, &code, &needShift)) {
+        if (needShift) {
+            mk_post_shift_flag(src, 1);
+            usleep(10 * 1000);
+            mk_post_keycode(src, code, kCGEventFlagMaskShift);
+            usleep(10 * 1000);
+            mk_post_shift_flag(src, 0);
+        } else {
+            mk_post_keycode(src, code, 0);
+        }
+        return;
+    }
+    // 非 ASCII 字符回退到 Unicode 字符串注入。
     CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
     if (down != NULL) {
         CGEventKeyboardSetUnicodeString(down, 1, &ch);
         CGEventPost(kCGHIDEventTap, down);
         CFRelease(down);
     }
-    usleep(6 * 1000);
+    usleep(14 * 1000);
     CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
     if (up != NULL) {
         CGEventKeyboardSetUnicodeString(up, 1, &ch);
@@ -99,18 +250,16 @@ static void mk_post_unicode_char(CGEventSourceRef src, UniChar ch) {
     }
 }
 
+static void mk_clear_password_field(CGEventSourceRef src) {
+    // 发送 Cmd+A 后 Delete (0x33) 清空密码框残留字符，防止黑屏唤醒阶段误触导致密码错误。
+    mk_post_keycode(src, (CGKeyCode)0x00, kCGEventFlagMaskCommand);
+    usleep(25 * 1000);
+    mk_post_keycode(src, (CGKeyCode)0x33, 0);
+    usleep(40 * 1000);
+}
+
 static void mk_post_return_key(CGEventSourceRef src) {
-    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)0x24, true);
-    if (down != NULL) {
-        CGEventPost(kCGHIDEventTap, down);
-        CFRelease(down);
-    }
-    usleep(12 * 1000);
-    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)0x24, false);
-    if (up != NULL) {
-        CGEventPost(kCGHIDEventTap, up);
-        CFRelease(up);
-    }
+    mk_post_keycode(src, (CGKeyCode)0x24, 0);
 }
 
 int mk_unlock_perform(void) {
@@ -146,17 +295,29 @@ int mk_unlock_perform(void) {
             CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
         }
 
-        // 发一次无害按键唤醒屏保/密码输入框聚焦。
-        CGEventRef shiftWake = CGEventCreateKeyboardEvent(src, (CGKeyCode)0x38, false);
-        if (shiftWake != NULL) {
-            CGEventSetType(shiftWake, kCGEventFlagsChanged);
-            CGEventSetFlags(shiftWake, 0);
-            CGEventPost(kCGHIDEventTap, shiftWake);
-            CFRelease(shiftWake);
+        // 发一次无害微移鼠标 + Shift 修饰键唤醒屏保并激活密码输入框焦点。
+        CGEventRef curEv = CGEventCreate(NULL);
+        if (curEv != NULL) {
+            CGPoint pt = CGEventGetLocation(curEv);
+            CFRelease(curEv);
+            CGEventRef mv1 = CGEventCreateMouseEvent(src, kCGEventMouseMoved, CGPointMake(pt.x + 2.0, pt.y), kCGMouseButtonLeft);
+            if (mv1 != NULL) {
+                CGEventPost(kCGHIDEventTap, mv1);
+                CFRelease(mv1);
+            }
+            usleep(20 * 1000);
+            CGEventRef mv2 = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (mv2 != NULL) {
+                CGEventPost(kCGHIDEventTap, mv2);
+                CFRelease(mv2);
+            }
         }
+        mk_post_shift_flag(src, 1);
+        usleep(20 * 1000);
+        mk_post_shift_flag(src, 0);
 
-        // 等待密码框稳定，期间若用户自己已解锁则立刻退出。
-        for (int i = 0; i < 9; i++) {
+        // 等待外接显示器唤醒与密码框稳定（最多 1.1 秒），期间若用户已手动解锁则立刻退出。
+        for (int i = 0; i < 22; i++) {
             usleep(50 * 1000);
             if (!mk_unlock_is_locked()) {
                 [pwdStr release];
@@ -175,31 +336,51 @@ int mk_unlock_perform(void) {
         [pwdStr getCharacters:chars range:NSMakeRange(0, len)];
         [pwdStr release];
 
-        for (NSUInteger i = 0; i < len; i++) {
-            if (!mk_unlock_is_locked()) {
+        int unlocked = 0;
+        // 最多尝试 2 次：首次若恰逢 Mac mini 外接显示器冷唤醒较慢，退避 800ms 清空后重试一次。
+        for (int attempt = 0; attempt < 2 && !unlocked; attempt++) {
+            if (attempt > 0) {
+                usleep(800 * 1000);
+                if (!mk_unlock_is_locked()) {
+                    unlocked = 1;
+                    break;
+                }
+            }
+
+            mk_clear_password_field(src);
+            for (NSUInteger i = 0; i < len; i++) {
+                if (!mk_unlock_is_locked()) {
+                    unlocked = 1;
+                    break;
+                }
+                mk_post_password_char(src, chars[i]);
+                usleep(30 * 1000);
+            }
+            if (unlocked) {
                 break;
             }
-            mk_post_unicode_char(src, chars[i]);
-            usleep(12 * 1000);
+
+            usleep(80 * 1000);
+            if (mk_unlock_is_locked()) {
+                mk_post_return_key(src);
+            }
+
+            // 轮询最多 3.0 秒确认解锁生效。
+            for (int i = 0; i < 30; i++) {
+                usleep(100 * 1000);
+                if (!mk_unlock_is_locked()) {
+                    unlocked = 1;
+                    break;
+                }
+            }
         }
+
         memset_s(chars, len * sizeof(UniChar), 0, len * sizeof(UniChar));
         free(chars);
-
-        usleep(60 * 1000);
-        if (mk_unlock_is_locked()) {
-            mk_post_return_key(src);
-        }
         if (src != NULL) {
             CFRelease(src);
         }
 
-        // 轮询最多 2.5 秒确认解锁生效。
-        for (int i = 0; i < 25; i++) {
-            usleep(100 * 1000);
-            if (!mk_unlock_is_locked()) {
-                return 0;
-            }
-        }
-        return 3;
+        return unlocked ? 0 : 3;
     }
 }

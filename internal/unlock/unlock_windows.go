@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -93,8 +94,12 @@ type serviceStatus struct {
 	dwWaitHint                uint32
 }
 
+// wtsInfoExHeader matches the leading fields of Windows WTSINFOEXW (64-bit aligned).
+// In WTSINFOEXW, DWORD Level (4B) is followed by an 8-byte-aligned union WTSINFOEX_LEVEL_W
+// (which contains LARGE_INTEGER timestamps), introducing 4 bytes of padding before SessionId.
 type wtsInfoExHeader struct {
 	Level        uint32
+	_            uint32
 	SessionId    uint32
 	SessionState uint32
 	SessionFlags int32
@@ -450,6 +455,53 @@ func runElevatedFlag(exePath, arg string) error {
 	return nil
 }
 
+func helperBinaryPath() string {
+	base := os.Getenv("ProgramData")
+	if base == "" {
+		base = `C:\ProgramData`
+	}
+	return filepath.Join(base, "MiniKVM", "MiniKVMHelper.exe")
+}
+
+func stageHelperBinary(srcExe string) (string, error) {
+	dst := helperBinaryPath()
+	if strings.EqualFold(filepath.Clean(srcExe), filepath.Clean(dst)) {
+		return dst, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(srcExe)
+	if err != nil {
+		return "", err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return dst, nil
+}
+
+func stopServiceIfRunning(svc uintptr) {
+	var st serviceStatus
+	r, _, _ := procQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st)))
+	if r == 0 || st.dwCurrentState == serviceStopped {
+		return
+	}
+	procControlService.Call(svc, serviceControlStop, uintptr(unsafe.Pointer(&st)))
+	for i := 0; i < 20; i++ {
+		procQueryServiceStatus.Call(svc, uintptr(unsafe.Pointer(&st)))
+		if st.dwCurrentState == serviceStopped {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
 func installServiceDirect(exePath string) error {
 	scm, _, err := procOpenSCManagerW.Call(0, 0, scManagerAllAccess)
 	if scm == 0 {
@@ -459,10 +511,21 @@ func installServiceDirect(exePath string) error {
 
 	namePtr, _ := syscall.UTF16PtrFromString(winServiceName)
 	dispPtr, _ := syscall.UTF16PtrFromString(winServiceDisplayName)
-	binCmd := fmt.Sprintf(`"%s" -service`, exePath)
-	binPtr, _ := syscall.UTF16PtrFromString(binCmd)
 
 	svc, _, _ := procOpenServiceW.Call(scm, uintptr(unsafe.Pointer(namePtr)), serviceAllAccess)
+	if svc != 0 {
+		// 先停止旧服务，再把新版二进制复制到稳定目录 %ProgramData%\MiniKVM\MiniKVMHelper.exe，
+		// 避免服务直接占用桌面 exe 导致无法覆盖更新或移动文件后服务无法启动。
+		stopServiceIfRunning(svc)
+	}
+
+	serviceExe := exePath
+	if staged, serr := stageHelperBinary(exePath); serr == nil {
+		serviceExe = staged
+	}
+	binCmd := fmt.Sprintf(`"%s" -service`, serviceExe)
+	binPtr, _ := syscall.UTF16PtrFromString(binCmd)
+
 	if svc == 0 {
 		var cerr error
 		svc, _, cerr = procCreateServiceW.Call(

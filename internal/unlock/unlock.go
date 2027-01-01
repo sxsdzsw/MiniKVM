@@ -111,9 +111,15 @@ func (m *Manager) ClearCredential() error {
 // TriggerAutoUnlock performs local unlock if enabled, credential exists and screen is currently locked.
 func (m *Manager) TriggerAutoUnlock(reason string) error {
 	if !m.enabled.Load() {
+		if reason == "peer_unlock" {
+			m.logf("收到对端同步解锁信号，但本机尚未开启「自动解锁」，已跳过")
+		}
 		return nil
 	}
 	if !platformHasCredential() {
+		if reason == "peer_unlock" {
+			m.logf("收到对端同步解锁信号，但本机尚未保存登录凭据，已跳过")
+		}
 		return nil
 	}
 	if !platformIsScreenLocked() {
