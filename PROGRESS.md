@@ -1,7 +1,7 @@
 # PROGRESS.md — MiniKVM 开发进度
 
 ## 当前状态
-- **阶段**：Phase 1 + Phase 2 全量功能（含图片剪贴板双向转换、Windows `CF_HDROP` 写入与原生系统托盘）已全部实现，准备进行 Go 工具链编译与单元测试验证。
+- **阶段**：`v1.1.11` 已完成 macOS 主控端光标锁定隐藏、macOS 切屏快捷键/界面适配及 Mac ↔ Win 跨屏纵坐标对齐修复，双端成品已重新编译并已更新本机 `/Applications/MiniKVM.app`。
 
 ## 已完成
 - [x] 创建项目目录结构（`cmd/master`, `cmd/client`, `internal/config`, `internal/proto`, `internal/net`, `internal/input`, `internal/clip`, `internal/tray`, `docs/`）并初始化 Git 仓库。
@@ -24,6 +24,12 @@
   - 增强 `TriggerAutoUnlock` 在收到 `peer_unlock` 信号但未开启开关/未存凭据时的中文日志提示。
   - 已知环境备注：本机 Windows 未安装 Go 工具链，需在 macOS 端执行 `git pull && make test && make all` 编译两端并实机回归验证。
 
+- [x] **v1.1.11 修复 macOS 主控端光标锁定、快捷键适配与跨屏纵坐标对齐**：
+  - 修复 macOS 主控切到远端后 Mac 光标仍在屏幕上移动的问题：`master_darwin.m` 启用后台光标控制（`SetsCursorInBackground` + `CGDisplayHideCursor`/`CGDisplayShowCursor`），将锚点定在主屏中心避开触发角，设置零抑制延迟，并在远端鼠标回调中过滤刚切入瞬间的 warp 跳变且对漂移光标持续重钉锚点。
+  - 修复 macOS 主控端切屏快捷键与界面文案：`master_darwin.go` 新增 `matchDarwinEscapeSlot` 支持 `⌃⌥1/2/3`（向下兼容 `⌃⌥⇧1/2/3`、外接 Win 键盘交换键位后的 `⌃⌘⇧1/2/3`，并兼容主键盘与小键盘数字键），补充 `master_darwin_test.go` 单测；`webui.go` 按 `app_os` 动态渲染 macOS / Windows 快捷键页、实时设备名及权限提示横幅。
+  - 修复 Mac ↔ Win 跨屏纵坐标错位/入屏竞态：`client_windows.go` 通过 `EnumDisplayMonitors` 按入屏/回边所在边缘显示器高度精确映射 `normY`，并在 `OnFocusEnter` 中先释放残留按键与 `SetCursorPos` 定位后再一次性激活 `focused`，消除首帧 UDP 竞态；`master_darwin.m` 按光标所在显示器纵坐标计算 `normY`；`server_core.go` 先锁定本机光标再开启 UDP 转发并在日志输出切入高度百分比。
+  - 已在 macOS 端完成相关单测、Windows 交叉编译校验与 `make all` 双端构建（`bin/MiniKVM.app`、`bin/MiniKVM-macOS.zip`、`bin/MiniKVM.exe`）。
+
 ## 待办 / 下一步
-- [ ] 在 macOS 端拉取 `v1.1.10` 执行 `make test && make all` 重新编译 Windows/macOS 两端并实机验证双向同步解锁。
+- [ ] 将新编译的 `bin/MiniKVM.exe`（v1.1.11）更新至 Windows 端，实机验证 Mac → Win 跨屏纵坐标一致性、远端光标锁定与 `⌃⌥1/2/3` 快捷键切换。
 - [ ] 在家庭环境（Mac 主控 + Windows 被控）与公司环境实机验证跨屏拖放与自动解锁体验。

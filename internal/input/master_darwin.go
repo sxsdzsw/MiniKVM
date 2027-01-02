@@ -138,8 +138,8 @@ func (h *MasterHook) SetRemoteActive(remote bool) {
 		h.remoteHeldKeys = make(map[uint16]proto.KeyEvent)
 		h.cancelEdgeTimerLocked()
 		h.mu.Unlock()
-		C.mk_master_set_remote_cursor(1)
 		h.remoteActive.Store(true)
+		C.mk_master_set_remote_cursor(1)
 	} else {
 		h.mu.Lock()
 		h.lastFlags = 0
@@ -237,22 +237,14 @@ func goDarwinMasterEvent(
 
 	mods := cgFlagsToProtoMods(uint64(flags))
 
-	// Escape hatch: Ctrl + Option + Shift + 1/2/3 works in both local and remote modes.
-	if evType == 4 && down != 0 && (mods&(proto.ModControl|proto.ModOption|proto.ModShift)) == (proto.ModControl|proto.ModOption|proto.ModShift) {
-		switch uint16(keycode) {
-		case MacKey1:
+	// macOS 切屏快捷键（本地与远端模式均生效）：
+	// 1. 推荐：Control + Option + 1/2/3（同时兼容 Control + Option + Shift + 1/2/3）
+	// 2. 兼容外接 Windows 键盘在 macOS 互换 Option/Command 后的 Control + Command + Shift + 1/2/3
+	// 均同时支持主键盘数字键与小键盘数字键。
+	if evType == 4 && down != 0 {
+		if slot := matchDarwinEscapeSlot(uint16(keycode), mods); slot != 0 {
 			if h.cb.OnEscapeSlot != nil {
-				go h.cb.OnEscapeSlot(1)
-			}
-			return 1
-		case MacKey2:
-			if h.cb.OnEscapeSlot != nil {
-				go h.cb.OnEscapeSlot(2)
-			}
-			return 1
-		case MacKey3:
-			if h.cb.OnEscapeSlot != nil {
-				go h.cb.OnEscapeSlot(3)
+				go h.cb.OnEscapeSlot(slot)
 			}
 			return 1
 		}
@@ -374,6 +366,11 @@ func (h *MasterHook) checkEdge(x, y float64, dx int64, dragBtn int, minX, minY, 
 	normY := 0.5
 	if maxY > minY {
 		normY = (y - minY) / (maxY - minY)
+		if normY < 0 {
+			normY = 0
+		} else if normY > 1 {
+			normY = 1
+		}
 	}
 
 	// 按住鼠标键拖动撞边：绝不直接切屏（防止把本机应用窗口拖丢）；左键拖动时走跨屏拖拽探测。
@@ -446,4 +443,35 @@ func cgFlagsToProtoMods(f uint64) proto.ModifierFlags {
 		m |= proto.ModCommand
 	}
 	return m
+}
+
+// matchDarwinEscapeSlot 识别 macOS 主控端切屏快捷键：
+// - Control + Option + 1/2/3（含 Shift 兼容）且不含 Command
+// - Control + Command + Shift + 1/2/3（兼容外接 Win 键盘交换 Option/Command）
+// 同时兼容主键盘 1/2/3 与数字小键盘 1/2/3。
+func matchDarwinEscapeSlot(keycode uint16, mods proto.ModifierFlags) int {
+	const (
+		macKeypad1 uint16 = 0x53
+		macKeypad2 uint16 = 0x54
+		macKeypad3 uint16 = 0x55
+	)
+
+	var slot int
+	switch keycode {
+	case MacKey1, macKeypad1:
+		slot = 1
+	case MacKey2, macKeypad2:
+		slot = 2
+	case MacKey3, macKeypad3:
+		slot = 3
+	default:
+		return 0
+	}
+
+	ctrlOpt := (mods&(proto.ModControl|proto.ModOption)) == (proto.ModControl|proto.ModOption) && (mods&proto.ModCommand) == 0
+	ctrlCmdShift := (mods & (proto.ModControl | proto.ModCommand | proto.ModShift)) == (proto.ModControl | proto.ModCommand | proto.ModShift)
+	if ctrlOpt || ctrlCmdShift {
+		return slot
+	}
+	return 0
 }

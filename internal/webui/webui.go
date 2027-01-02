@@ -738,26 +738,7 @@ const indexHTML = `<!doctype html>
 
       <!-- Tab 3: 快捷键 -->
       <div class="tab-pane" id="mpane-hotkeys">
-        <div class="sc-cols">
-          <div style="display:flex;flex-direction:column;">
-            <div class="group-label">切屏与同步控制</div>
-            <div class="sc-list">
-              <div class="sc-row"><span>强制切回 Windows</span><kbd>Ctrl+Alt+Shift+1</kbd></div>
-              <div class="sc-row"><span>切换至 Mac 1</span><kbd>Ctrl+Alt+Shift+2</kbd></div>
-              <div class="sc-row"><span>切换至 Mac 2</span><kbd>Ctrl+Alt+Shift+3</kbd></div>
-              <div class="sc-row"><span>三机同步锁屏</span><kbd>Win+L / 锁屏键</kbd></div>
-            </div>
-          </div>
-          <div style="display:flex;flex-direction:column;">
-            <div class="group-label">MX Keys 跨系统映射 (Win → Mac)</div>
-            <div class="sc-list">
-              <div class="sc-row"><span>区域截图</span><kbd>Win+Shift+S</kbd></div>
-              <div class="sc-row"><span>调度中心</span><kbd>Win+Tab</kbd></div>
-              <div class="sc-row"><span>表情符号面板</span><kbd>Win + .</kbd></div>
-              <div class="sc-row"><span>顶部音量/媒体键</span><kbd>自动直通</kbd></div>
-            </div>
-          </div>
-        </div>
+        <div class="sc-cols" id="hotkeysCols"></div>
       </div>
 
       <!-- Tab 3: 高级 -->
@@ -1141,7 +1122,7 @@ function renderGrid5x3(s) {
   const strip = document.getElementById('unassignedStrip');
   const clients = s.clients || [];
   if (clients.length === 0) {
-    strip.innerHTML = '<span>等待 Mac 客户端连接（在 Mac 客户端填写 ' + s.master_ip + ' 即可自动出现）</span>';
+    strip.innerHTML = '<span>等待客户端连接（在另一台电脑客户端填写 ' + s.master_ip + ' 即可自动出现）</span>';
   } else {
     strip.innerHTML = '<span>已连接设备：</span>' + clients.map(c =>
       '<div class="mac-pill" draggable="true" ondragstart="onDragStart(event,\'' + c.id + '\')">' +
@@ -1149,6 +1130,64 @@ function renderGrid5x3(s) {
         '<span>' + c.name + '</span>' +
       '</div>'
     ).join('');
+  }
+}
+
+function escHtml(str) {
+  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderHotkeys(s) {
+  const el = document.getElementById('hotkeysCols');
+  if (!el || !s) return;
+  const isMac = s.app_os === 'darwin';
+  const clients = s.clients || [];
+  const slot2 = clients.find(c => c.slot === 2);
+  const slot3 = clients.find(c => c.slot === 3);
+  const selfName = escHtml(s.computer_name || (isMac ? 'Mac 本机' : 'Windows 本机'));
+  const slot2Name = escHtml(slot2 ? slot2.name : (isMac ? '副机 1' : 'Mac 1'));
+  const slot3Name = escHtml(slot3 ? slot3.name : (isMac ? '副机 2' : 'Mac 2'));
+
+  if (isMac) {
+    el.innerHTML =
+      '<div style="display:flex;flex-direction:column;">' +
+        '<div class="group-label">切屏与同步控制（macOS 键盘）</div>' +
+        '<div class="sc-list">' +
+          '<div class="sc-row"><span>强制切回本机 (' + selfName + ')</span><kbd>⌃⌥1</kbd></div>' +
+          '<div class="sc-row"><span>切换至 ' + slot2Name + '</span><kbd>⌃⌥2</kbd></div>' +
+          '<div class="sc-row"><span>切换至 ' + slot3Name + '</span><kbd>⌃⌥3</kbd></div>' +
+          '<div class="sc-row"><span>同步锁定全部设备</span><kbd>⌃⌘Q</kbd></div>' +
+        '</div>' +
+      '</div>' +
+      '<div style="display:flex;flex-direction:column;">' +
+        '<div class="group-label">macOS 主控键位说明（Mac → Win）</div>' +
+        '<div class="sc-list">' +
+          '<div class="sc-row"><span>兼容四键 / 外接 Win 键盘</span><kbd>⌃⌥⇧1~3 / ⌃⌘⇧1~3</kbd></div>' +
+          '<div class="sc-row"><span>数字键范围</span><kbd>主键盘 / 小键盘 1~3</kbd></div>' +
+          '<div class="sc-row"><span>⌘ Command 键</span><kbd>自动映射为 Win Ctrl</kbd></div>' +
+          '<div class="sc-row"><span>边缘滑屏切换</span><kbd>左右屏边缘等高切入</kbd></div>' +
+        '</div>' +
+      '</div>';
+  } else {
+    el.innerHTML =
+      '<div style="display:flex;flex-direction:column;">' +
+        '<div class="group-label">切屏与同步控制（Windows 键盘）</div>' +
+        '<div class="sc-list">' +
+          '<div class="sc-row"><span>强制切回本机 (' + selfName + ')</span><kbd>Ctrl+Alt+Shift+1</kbd></div>' +
+          '<div class="sc-row"><span>切换至 ' + slot2Name + '</span><kbd>Ctrl+Alt+Shift+2</kbd></div>' +
+          '<div class="sc-row"><span>切换至 ' + slot3Name + '</span><kbd>Ctrl+Alt+Shift+3</kbd></div>' +
+          '<div class="sc-row"><span>多机同步锁屏</span><kbd>Win+L / 锁屏键</kbd></div>' +
+        '</div>' +
+      '</div>' +
+      '<div style="display:flex;flex-direction:column;">' +
+        '<div class="group-label">MX Keys 跨系统映射 (Win → Mac)</div>' +
+        '<div class="sc-list">' +
+          '<div class="sc-row"><span>区域截图</span><kbd>Win+Shift+S</kbd></div>' +
+          '<div class="sc-row"><span>调度中心</span><kbd>Win+Tab</kbd></div>' +
+          '<div class="sc-row"><span>表情符号面板</span><kbd>Win + .</kbd></div>' +
+          '<div class="sc-row"><span>顶部音量/媒体键</span><kbd>自动直通</kbd></div>' +
+        '</div>' +
+      '</div>';
   }
 }
 
@@ -1179,7 +1218,7 @@ function render(s) {
   ipEl.disabled = s.running;
 
   const permBanner = document.getElementById('permBanner');
-  permBanner.classList.toggle('show', s.app_os === 'darwin' && s.mode === 'client' && !s.accessibility_ok);
+  permBanner.classList.toggle('show', s.app_os === 'darwin' && !s.accessibility_ok);
 
   document.getElementById('statusDot').className = 'status-dot ' + (s.running ? 'run' : 'idle');
   document.getElementById('statusText').textContent = s.status_text || (s.running ? 'MiniKVM 正在运行' : 'MiniKVM 未在运行');
@@ -1194,6 +1233,7 @@ function render(s) {
   }
 
   renderGrid5x3(s);
+  renderHotkeys(s);
   renderUnlockStatus(s);
   if (!settingsSynced) {
     syncModalSettings();

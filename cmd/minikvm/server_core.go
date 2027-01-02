@@ -421,10 +421,11 @@ func (a *miniKVMApp) switchToClient(ep *config.ClientEndpoint, masterEdge string
 		EntryNormY: normY,
 		ViaHotkey:  viaHotkey,
 	})
-	mouseUDP.SetTarget(udpAddr)
+	// 先锁定并锚定本机光标，再开启 UDP 转发，避免切屏瞬间的锚点 warp 泄漏到副机。
 	hook.SetRemoteActive(true)
+	mouseUDP.SetTarget(udpAddr)
 	tray.SetStatus("MK", fmt.Sprintf("MiniKVM (%s) — 焦点: %s", a.lanIP, ep.Name))
-	a.addLog("焦点切换至 %s (%s, 边缘=%s)", ep.Name, ep.Host, masterEdge)
+	a.addLog("焦点切换至 %s (%s, 边缘=%s, Y=%.0f%%)", ep.Name, ep.Host, masterEdge, normY*100)
 }
 
 func (a *miniKVMApp) FocusDevice(deviceID string) {

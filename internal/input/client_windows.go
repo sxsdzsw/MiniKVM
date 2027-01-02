@@ -4,6 +4,7 @@ package input
 
 import (
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -12,9 +13,75 @@ import (
 )
 
 var (
-	procSendInput    = user32.NewProc("SendInput")
-	procGetCursorPos = user32.NewProc("GetCursorPos")
+	procSendInput           = user32.NewProc("SendInput")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
+	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
 )
+
+type winRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type monitorInfo struct {
+	CbSize    uint32
+	RcMonitor winRect
+	RcWork    winRect
+	DwFlags   uint32
+}
+
+var (
+	enumMonMu sync.Mutex
+	enumMons  []winRect
+)
+
+var enumMonitorCallback = syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if r != 0 {
+		enumMons = append(enumMons, mi.RcMonitor)
+	}
+	return 1
+})
+
+// winEdgeMonitorBounds 返回最左或最右边缘所在显示器的像素边界，
+// 避免多屏高度不一致时按虚拟桌面外接矩形映射导致纵坐标偏移。
+func winEdgeMonitorBounds(pickLeft bool, fallbackLeft, fallbackTop, fallbackRight, fallbackBottom int32) (mLeft, mTop, mRight, mBottom, mHeight int32) {
+	enumMonMu.Lock()
+	enumMons = enumMons[:0]
+	procEnumDisplayMonitors.Call(0, 0, enumMonitorCallback, 0)
+	mons := append([]winRect(nil), enumMons...)
+	enumMonMu.Unlock()
+
+	if len(mons) == 0 {
+		return fallbackLeft, fallbackTop, fallbackRight, fallbackBottom, fallbackBottom - fallbackTop + 1
+	}
+	best := mons[0]
+	for _, r := range mons[1:] {
+		if pickLeft {
+			if r.Left < best.Left {
+				best = r
+			}
+		} else {
+			if r.Right > best.Right {
+				best = r
+			}
+		}
+	}
+	mLeft = best.Left
+	mTop = best.Top
+	mRight = best.Right - 1
+	mBottom = best.Bottom - 1
+	mHeight = best.Bottom - best.Top
+	if mHeight < 1 {
+		return fallbackLeft, fallbackTop, fallbackRight, fallbackBottom, fallbackBottom - fallbackTop + 1
+	}
+	return mLeft, mTop, mRight, mBottom, mHeight
+}
 
 const (
 	inputMouse    uint32 = 0
@@ -242,21 +309,11 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	vLeft, vTop, vRight, vBottom, vHeight := winVirtualBounds()
 
 	c.mu.Lock()
-	c.focused = true
+	// 先暂停接收相对移动，待释放残留按键并完成 SetCursorPos 定位后再一次性激活，避免首帧 UDP 竞态覆盖纵坐标。
+	c.focused = false
 	prevBtn := c.activeButton
 	c.activeButton = 0
 	held := c.drainHeldKeysLocked()
-	c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight = vLeft, vTop, vRight, vBottom, vHeight
-	c.hasBounds = true
-	switch masterEdge {
-	case "left":
-		c.returnEdge = 2
-	case "right":
-		c.returnEdge = 1
-	default:
-		c.returnEdge = 0
-	}
-	c.returnBlockedUntil = time.Now().Add(200 * time.Millisecond)
 	c.suppressReturnEdge = false
 	c.suppressReturnUntil = time.Time{}
 	hasSaved := c.hasSavedPos
@@ -264,6 +321,16 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	c.mu.Unlock()
 
 	releaseWinClientInputs(held, prevBtn)
+
+	var retEdge int
+	switch masterEdge {
+	case "left":
+		retEdge = 2
+	case "right":
+		retEdge = 1
+	default:
+		retEdge = 0
+	}
 
 	var targetX, targetY int32
 	var needWarp bool
@@ -274,17 +341,19 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 		if normY > 1 {
 			normY = 1
 		}
-		y := vTop + int32(normY*float64(vHeight-1))
-		if y < vTop+12 {
-			y = vTop + 12
+		enterLeft := masterEdge == "right"
+		mLeft, mTop, mRight, mBottom, mHeight := winEdgeMonitorBounds(enterLeft, vLeft, vTop, vRight, vBottom)
+		y := mTop + int32(normY*float64(mHeight-1))
+		if y < mTop+8 {
+			y = mTop + 8
 		}
-		if y > vBottom-12 {
-			y = vBottom - 12
+		if y > mBottom-8 {
+			y = mBottom - 8
 		}
-		if masterEdge == "left" {
-			targetX, targetY = vRight-40, y
+		if enterLeft {
+			targetX, targetY = mLeft+12, y
 		} else {
-			targetX, targetY = vLeft+40, y
+			targetX, targetY = mRight-12, y
 		}
 		needWarp = true
 	} else if viaHotkey && hasSaved {
@@ -301,10 +370,15 @@ func (c *ClientInjector) OnFocusEnter(masterEdge string, normY float64, viaHotke
 	}
 
 	c.mu.Lock()
+	c.vLeft, c.vTop, c.vRight, c.vBottom, c.vHeight = vLeft, vTop, vRight, vBottom, vHeight
+	c.hasBounds = true
+	c.returnEdge = retEdge
+	c.returnBlockedUntil = time.Now().Add(200 * time.Millisecond)
 	c.curX = targetX
 	c.curY = targetY
 	c.hasCurPos = true
 	c.lastMoveAt = time.Now()
+	c.focused = true
 	c.mu.Unlock()
 }
 
@@ -425,6 +499,15 @@ func (c *ClientInjector) MoveRelative(dx, dy int16) {
 			c.returnEdge = 0
 			c.hasCurPos = false
 			c.mu.Unlock()
+			_, mTop, _, _, mHeight := winEdgeMonitorBounds(retEdge == 1, vLeft, vTop, vRight, vBottom)
+			if mHeight > 1 {
+				normY = float64(ny-mTop) / float64(mHeight-1)
+				if normY < 0 {
+					normY = 0
+				} else if normY > 1 {
+					normY = 1
+				}
+			}
 			releaseWinClientInputs(held, 0)
 			procSetCursorPos.Call(uintptr(vRight), uintptr(vBottom))
 			if cb != nil {
